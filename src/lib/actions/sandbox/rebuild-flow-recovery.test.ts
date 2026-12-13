@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import YAML from "yaml";
 
 import { describe, expect, it, vi } from "vitest";
 import { expectNoSandboxDelete } from "../../../../test/helpers/rebuild-delete-assertions";
@@ -17,8 +19,8 @@ import {
   snapshotBackup,
   pairingSettlement,
 } from "../../../../test/helpers/rebuild-flow-harness";
-import os from "node:os";
 import * as sandboxState from "../../state/sandbox";
+import { loadPresetForAgent, resolveAgentBaselinePolicy } from "../../policy";
 import { textContainsHighConfidenceCredential } from "../../security/credential-filter";
 import { fingerprintSandboxLiveIdentity } from "../../onboard/sandbox-recreate-transaction";
 import {
@@ -124,6 +126,7 @@ describe("rebuildSandbox flow: recovery", () => {
 
   function stoppedRecoveryHarness(
     agentName: "openclaw" | "langchain-deepagents-code" = "openclaw",
+    readiness: "terminal" | "not_ready" = "terminal",
   ) {
     const nativeDirectory = fs.mkdtempSync(
       path.join(os.tmpdir(), "nemoclaw-rebuild-stopped-source-"),
@@ -157,7 +160,13 @@ describe("rebuildSandbox flow: recovery", () => {
           }
         : {}),
       sandboxInventory: {
-        sandboxes: [{ name: "alpha", phase: "Error", readiness: "terminal" }],
+        sandboxes: [
+          {
+            name: "alpha",
+            phase: readiness === "terminal" ? "Error" : "Stopped",
+            readiness,
+          },
+        ],
       },
     });
     const configureSession: typeof configureDcodeSession =
@@ -187,6 +196,47 @@ describe("rebuildSandbox flow: recovery", () => {
       expect(harness.onboardSpy).toHaveBeenCalled();
       expect(openClawLifecycle.beginOpenClawBackupQuiesce).not.toHaveBeenCalled();
       expect(mcpBridgeSource.inspectAgentMcpSources).not.toHaveBeenCalled();
+      expect(captured.dispose).toHaveBeenCalledOnce();
+    } finally {
+      fs.rmSync(captured.cleanupDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("rebuilds a fresh not-ready source and restores that backup without inspecting or starting it", async () => {
+    const { captured, harness } = stoppedRecoveryHarness("openclaw", "not_ready");
+    try {
+      await expect(
+        harness.rebuildSandbox("alpha", ["--yes"], { throwOnError: true }),
+      ).resolves.toBeUndefined();
+      expect(harness.backupSandboxStateSpy).toHaveBeenCalledOnce();
+      expect(harness.backupSandboxStateSpy).toHaveBeenCalledWith(
+        "alpha",
+        expect.objectContaining({
+          nativeStateSource: {
+            root: "/sandbox",
+            directory: captured.nativeDirectory,
+            assertCurrent: captured.assertCurrent,
+          },
+          validateBeforePublish: expect.any(Function),
+        }),
+      );
+      const { manifest } = harness.backupSandboxStateSpy.mock.results[0]!.value as {
+        manifest: { backupPath: string };
+      };
+      expect(harness.restoreSandboxStateSpy).toHaveBeenCalledOnce();
+      expect(harness.restoreSandboxStateSpy).toHaveBeenCalledWith(
+        "alpha",
+        manifest.backupPath,
+        expect.objectContaining({ targetAgentType: "openclaw" }),
+      );
+      expect(harness.restoreSandboxStateSpy.mock.invocationCallOrder[0]).toBeGreaterThan(
+        harness.backupSandboxStateSpy.mock.invocationCallOrder[0]!,
+      );
+      expect(harness.onboardSpy).toHaveBeenCalled();
+      expect(mcpBridgeSource.inspectAgentMcpSources).not.toHaveBeenCalled();
+      expect(
+        harness.runOpenshellSpy.mock.calls.some(([args]) => (args as string[]).includes("start")),
+      ).toBe(false);
       expect(captured.dispose).toHaveBeenCalledOnce();
     } finally {
       fs.rmSync(captured.cleanupDirectory, { recursive: true, force: true });
@@ -307,6 +357,56 @@ describe("rebuildSandbox flow: recovery", () => {
 
     expect(policies.captureRecordedSandboxBasePolicy).not.toHaveBeenCalled();
     expect(recreatedPolicy).toBe(policy);
+  });
+
+  it("recreates a missing sandbox with a narrowed legacy policy and keeps the original", async () => {
+    const document = YAML.parse(resolveAgentBaselinePolicy("openclaw")!.content);
+    const brew = YAML.parse(loadPresetForAgent("brew", { agent: "openclaw" })!);
+    brew.network_policies.brew.endpoints.find(
+      (endpoint: { host: string }) => endpoint.host === "github.com",
+    )!.tls = "skip";
+    brew.network_policies.brew.endpoints.find(
+      (endpoint: { host: string }) => endpoint.host === "raw.githubusercontent.com",
+    )!.tls = "skip";
+    document.network_policies.brew = brew.network_policies.brew;
+    document.network_policies.npm_yarn = YAML.parse(
+      loadPresetForAgent("npm", { agent: "openclaw" })!,
+    ).network_policies.npm_yarn;
+    document.network_policies["openclaw-pricing"] = YAML.parse(
+      loadPresetForAgent("openclaw-pricing", { agent: "openclaw" })!,
+    ).network_policies["openclaw-pricing"];
+    document.network_policies.custom = {
+      endpoints: [{ host: "example.com", port: 443, tls: "skip" }],
+    };
+    const original = YAML.stringify(document);
+    const recoveryManifest = makePreparedRecoveryPolicy(original);
+    const originalPath = path.join(
+      recoveryManifest.backupPath,
+      recoveryManifest.rebuildPolicyHandoff!.file,
+    );
+    let recreatedPolicy = "";
+    const harness = createRebuildFlowHarness({
+      staleRecovery: true,
+      preDeleteLatestManifest: recoveryManifest,
+      onboard: (_session, options) => {
+        recreatedPolicy = fs.readFileSync(String(options.rebuildPolicySourcePath), "utf8");
+      },
+    });
+
+    await expect(
+      harness.rebuildSandbox("alpha", ["--yes"], {
+        throwOnError: true,
+        recoveryManifest,
+      }),
+    ).resolves.toBeUndefined();
+
+    const replacement = YAML.parse(recreatedPolicy);
+    expect(replacement.network_policies.brew).toBeUndefined();
+    expect(replacement.network_policies.npm_yarn).toBeUndefined();
+    expect(replacement.network_policies["openclaw-pricing"]).toBeUndefined();
+    expect(replacement.network_policies.custom).toEqual(document.network_policies.custom);
+    expect(fs.readFileSync(originalPath, "utf8")).toBe(original);
+    expect(harness.backupSandboxStateSpy).not.toHaveBeenCalled();
   });
 
   it("stops before deletion when the retained pre-upgrade policy changes at the delete edge", async () => {
@@ -449,6 +549,8 @@ describe("rebuildSandbox flow: recovery", () => {
     // interrupted run's calls have to be dropped before the restart.
     restarted.runOpenshellSpy.mockClear();
     restarted.onboardSpy.mockClear();
+    restarted.prepareMcpBridgesForRebuildSpy.mockClear();
+    restarted.restoreSandboxStateSpy.mockClear();
     return restarted;
   }
 
@@ -472,9 +574,9 @@ describe("rebuildSandbox flow: recovery", () => {
     async (phase) => {
       const restarted = restartRebuild(FOREIGN_PROBE, await interruptAfterCreate(phase));
 
-      await expect(restarted.rebuildSandbox("alpha", ["--yes"])).rejects.toThrow(
-        /not the journaled replacement/,
-      );
+      await expect(
+        restarted.rebuildSandbox("alpha", ["--yes"], { throwOnError: true }),
+      ).rejects.toThrow(/not the journaled source or replacement/);
 
       expectNoSandboxDelete(restarted.runOpenshellSpy);
       expect(restarted.onboardSpy).not.toHaveBeenCalled();
@@ -613,26 +715,56 @@ describe("rebuildSandbox flow: recovery", () => {
     restarted.session.checkpoint = checkpoint;
     restarted.runOpenshellSpy.mockClear();
     restarted.onboardSpy.mockClear();
+    restarted.prepareMcpBridgesForRebuildSpy.mockClear();
+    restarted.restoreSandboxStateSpy.mockClear();
     return restarted;
   }
 
   it.each(LIVE_SOURCE_PHASES)(
-    "deletes the journaled source when a rebuild restarts from '%s' (#7734)",
+    "refuses a retained backup while the source remains at phase %s (#14073)",
     async (phase) => {
       const restarted = restartFromJournaledSource(
         [SOURCE_PROBE, SOURCE_PROBE, null],
         await interruptBeforeCreate(phase),
       );
 
-      await restarted.rebuildSandbox("alpha", ["--yes"]);
+      const checkpoint = structuredClone(restarted.session.checkpoint);
+      await expect(
+        restarted.rebuildSandbox("alpha", ["--yes"], { throwOnError: true }),
+      ).rejects.toThrow("The original sandbox still exists");
 
-      expect(restarted.runOpenshellSpy).toHaveBeenCalledWith(
-        ["sandbox", "delete", "-g", "nemoclaw", "alpha"],
-        expect.objectContaining({ ignoreError: true }),
-      );
-      expect(restarted.onboardSpy).toHaveBeenCalled();
+      expectNoSandboxDelete(restarted.runOpenshellSpy);
+      expect(restarted.prepareMcpBridgesForRebuildSpy).not.toHaveBeenCalled();
+      expect(restarted.restoreSandboxStateSpy).not.toHaveBeenCalled();
+      expect(restarted.onboardSpy).not.toHaveBeenCalled();
+      expect(restarted.session.checkpoint).toEqual(checkpoint);
     },
   );
+
+  it("exits with recovery guidance even with --force while the source survives (#14073)", async () => {
+    const restarted = restartFromJournaledSource(
+      [SOURCE_PROBE],
+      await interruptBeforeCreate("planned"),
+    );
+
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+      throw new Error("recovery refusal exit");
+    });
+    await expect(restarted.rebuildSandbox("alpha", ["--yes", "--force"])).rejects.toThrow(
+      "recovery refusal exit",
+    );
+    expect(exit).toHaveBeenCalledWith(1);
+
+    expect(restarted.errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("The retained backup may exclude newer conversations or MCP changes"),
+    );
+    expect(restarted.errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("Ask a NemoClaw maintainer to reconcile"),
+    );
+    expectNoSandboxDelete(restarted.runOpenshellSpy);
+    expect(restarted.prepareMcpBridgesForRebuildSpy).not.toHaveBeenCalled();
+    expect(restarted.restoreSandboxStateSpy).not.toHaveBeenCalled();
+  });
 
   it.each(PRE_CREATE_PHASES)(
     "creates the replacement without a second delete when a rebuild restarts from '%s' with the source already absent (#7734)",
@@ -656,7 +788,7 @@ describe("rebuildSandbox flow: recovery", () => {
 
       await expect(
         restarted.rebuildSandbox("alpha", ["--yes"], { throwOnError: true }),
-      ).rejects.toThrow(/the live same-name sandbox is not the journaled source/);
+      ).rejects.toThrow(/not the journaled source/);
 
       expectNoSandboxDelete(restarted.runOpenshellSpy);
       expect(restarted.onboardSpy).not.toHaveBeenCalled();
@@ -671,9 +803,9 @@ describe("rebuildSandbox flow: recovery", () => {
         await interruptBeforeCreate(phase),
       );
 
-      await expect(restarted.rebuildSandbox("alpha", ["--yes"])).rejects.toThrow(
-        /no longer has the journaled source identity/,
-      );
+      await expect(
+        restarted.rebuildSandbox("alpha", ["--yes"], { throwOnError: true }),
+      ).rejects.toThrow(/not the journaled source or replacement/);
 
       expectNoSandboxDelete(restarted.runOpenshellSpy);
       expect(restarted.onboardSpy).not.toHaveBeenCalled();
@@ -686,9 +818,9 @@ describe("rebuildSandbox flow: recovery", () => {
       await interruptBeforeCreate("deleted"),
     );
 
-    await expect(restarted.rebuildSandbox("alpha", ["--yes"])).rejects.toThrow(
-      /appeared before replacement registration committed/,
-    );
+    await expect(
+      restarted.rebuildSandbox("alpha", ["--yes"], { throwOnError: true }),
+    ).rejects.toThrow("The original sandbox still exists");
 
     expectNoSandboxDelete(restarted.runOpenshellSpy);
     expect(restarted.onboardSpy).not.toHaveBeenCalled();
@@ -782,7 +914,7 @@ describe("rebuildSandbox flow: recovery", () => {
   });
 
   it.each(LIVE_SOURCE_PHASES)(
-    "recaptures MCP state before deleting from a '%s' recovery journal without its handoff (#10394)",
+    "refuses the surviving source from a '%s' recovery journal without its handoff (#14073)",
     async (phase) => {
       const mcpEntry = {
         server: "github",
@@ -827,33 +959,32 @@ describe("rebuildSandbox flow: recovery", () => {
         },
       });
       restarted.session.checkpoint = checkpoint;
+      restarted.prepareMcpBridgesForRebuildSpy.mockClear();
+      restarted.runOpenshellSpy.mockClear();
+      restarted.onboardSpy.mockClear();
+      const inspectMcp = vi.mocked(mcpBridgeSource.inspectAgentMcpSources);
+      inspectMcp.mockClear();
+      const checkpointBefore = structuredClone(checkpoint);
+      const manifestBefore = fs.readFileSync(
+        path.join(interrupted.backupPath, "rebuild-manifest.json"),
+        "utf8",
+      );
 
       await expect(
         restarted.rebuildSandbox("alpha", ["--yes"], {
           throwOnError: true,
           recoveryManifest,
         }),
-      ).resolves.toBeUndefined();
+      ).rejects.toThrow("The original sandbox still exists");
 
-      expect(restarted.prepareMcpBridgesForRebuildSpy).toHaveBeenCalledWith(
-        "alpha",
-        { gatewayName: "nemoclaw", workspace: "default" },
-        [expect.objectContaining(mcpEntry)],
-      );
-      expect(restarted.runOpenshellSpy).toHaveBeenCalledWith(
-        ["sandbox", "delete", "-g", "nemoclaw", "alpha"],
-        expect.objectContaining({ ignoreError: true }),
-      );
-      const deleteCall = restarted.runOpenshellSpy.mock.calls.findIndex(
-        ([argv]) => argv[0] === "sandbox" && argv[1] === "delete",
-      );
-      expect(deleteCall).toBeGreaterThanOrEqual(0);
-      expect(restarted.prepareMcpBridgesForRebuildSpy.mock.invocationCallOrder.at(-1)).toBeLessThan(
-        restarted.runOpenshellSpy.mock.invocationCallOrder[deleteCall]!,
-      );
-      expect(restarted.onboardSpy.mock.invocationCallOrder[0]).toBeGreaterThan(
-        restarted.runOpenshellSpy.mock.invocationCallOrder[deleteCall]!,
-      );
+      expect(inspectMcp).not.toHaveBeenCalled();
+      expect(restarted.prepareMcpBridgesForRebuildSpy).not.toHaveBeenCalled();
+      expectNoSandboxDelete(restarted.runOpenshellSpy);
+      expect(restarted.onboardSpy).not.toHaveBeenCalled();
+      expect(restarted.session.checkpoint).toEqual(checkpointBefore);
+      expect(
+        fs.readFileSync(path.join(interrupted.backupPath, "rebuild-manifest.json"), "utf8"),
+      ).toBe(manifestBefore);
     },
   );
 
@@ -987,7 +1118,7 @@ describe("rebuildSandbox flow: recovery", () => {
     ).rejects.toThrow("manifest boom");
 
     const errors = harness.errorSpy.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(errors).toContain("messaging manifest plan could not be staged");
+    expect(errors).toContain("messaging plan validation failed.");
     expect(harness.releaseOnboardLockSpy).toHaveBeenCalledOnce();
     expect(harness.backupSandboxStateSpy).not.toHaveBeenCalled();
     expectNoSandboxDelete(harness.runOpenshellSpy);

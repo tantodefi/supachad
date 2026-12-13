@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
+  SwitchyardPreflightError,
+  switchyardStateForEntry,
+  verifySwitchyardRequest,
+  observeSwitchyardPreflight,
+} from "../../onboard/switchyard/preflight";
+
+import {
   normalizeNativeLocalProviderAttachment,
   type NativeLocalProviderAttachment,
 } from "../../inference/native-local/contract";
@@ -27,11 +34,11 @@ import { REPOSITORY_ROOT } from "../../core/repository-root";
 import type { ProviderHealthStatus } from "../../inference/health";
 import {
   NVIDIA_HOSTED_NATIVE_ENDPOINT,
+  isNativeNvidiaProvider,
   verifyNativeNvidiaProviderAttachment,
   type NativeNvidiaProviderAttachment,
 } from "../../inference/native-nvidia";
 import { isOpenRouterRuntimeAdapterModelsRoute404 } from "../../inference/openrouter";
-import { RETRIABLE_HTTP_PROBE_STATUSES } from "../../inference/probe/transient-http-policy";
 import {
   buildSandboxInferenceRouteProbeRequest,
   classifyInferenceRouteFailureLabel,
@@ -40,6 +47,7 @@ import {
   parseSandboxInferenceRouteProbeResult,
 } from "./connect-inference-route-probe";
 import {
+  isTransientInferenceInvocationFailure,
   probeSandboxInferenceInvocation,
   READINESS_INFERENCE_INVOCATION_TIMEOUT_MS,
   resolveSandboxInferenceInvocationEndpoint,
@@ -48,6 +56,7 @@ import {
 } from "./inference-invocation-probe";
 import { DCODE_AGENT_NAME } from "./rebuild-dcode-target";
 
+export { isTransientInferenceInvocationFailure } from "./inference-invocation-probe";
 export type { SandboxInferenceInvocationResult } from "./inference-invocation-probe";
 export type ProbeSandboxInferenceInvocation = typeof probeSandboxInferenceInvocation;
 
@@ -317,20 +326,20 @@ function classifyInferenceInvocationFailureLabel(
   return "unhealthy";
 }
 
-/**
- * True only when the inference request itself was declined with a transient
- * gateway or availability status, so sending it again is worthwhile.
- *
- * HTTP 401, 403, 404, and 500, an invalid 2xx response body, and a request
- * that never reached an HTTP status all return false: those describe the route
- * as it is, so a caller must report them without retrying. A null invocation
- * also returns false, because no inference request was sent.
- */
-export function isTransientInferenceInvocationFailure(
-  invocation: SandboxInferenceInvocationResult | null,
-): boolean {
-  if (invocation === null || invocation.ok) return false;
-  return invocation.httpStatus !== null && RETRIABLE_HTTP_PROBE_STATUSES.has(invocation.httpStatus);
+function degradedNvidiaInferenceHealth(
+  endpoint: string,
+  invocation: Extract<SandboxInferenceInvocationResult, { ok: false }>,
+  subprobes: ProviderHealthStatus[],
+): ProviderHealthStatus {
+  return {
+    ok: true,
+    probed: false,
+    degraded: true,
+    providerLabel: "Inference route",
+    endpoint,
+    detail: `NVIDIA upstream is temporarily unavailable; model inference was not verified. ${invocation.detail}`,
+    ...(subprobes.length ? { subprobes } : {}),
+  };
 }
 
 /**
@@ -474,6 +483,15 @@ export function buildSandboxInferenceRouteHealth(
             nativeEndpointUrl: context.nativeEndpointUrl,
           });
     const diagnostics = providerHealthDiagnostics(providerHealth, Boolean(invocation?.ok));
+    if (
+      invocation &&
+      !invocation.ok &&
+      (!providerHealth || providerHealth.ok) &&
+      isNativeNvidiaProvider(context.provider ?? "") &&
+      isTransientInferenceInvocationFailure(invocation)
+    ) {
+      return degradedNvidiaInferenceHealth(endpoint, invocation, diagnostics);
+    }
     const nativeHealth: ProviderHealthStatus = invocation?.ok
       ? {
           ok: true,
@@ -500,6 +518,18 @@ export function buildSandboxInferenceRouteHealth(
     gateway !== null && gateway.ok && routeStatusAccepted(gateway, invocation, context);
   let routeHealth: ProviderHealthStatus;
   if (gateway?.ok && invocation) {
+    if (
+      !invocation.ok &&
+      accepted &&
+      (!providerHealth || providerHealth.ok) &&
+      isNativeNvidiaProvider(context.provider ?? "") &&
+      isTransientInferenceInvocationFailure(invocation)
+    ) {
+      return degradedNvidiaInferenceHealth(invocation.endpoint ?? endpoint, invocation, [
+        reachableRouteSubprobe(gateway, endpoint),
+        ...diagnostics,
+      ]);
+    }
     const invoked = buildInvokedRouteHealth(gateway, endpoint, invocation);
     routeHealth =
       invoked.ok && !accepted
@@ -604,5 +634,128 @@ export function readNativeStatusSelection(entry: SandboxEntry | null | undefined
     endpoint: local
       ? (attachment?.endpointUrl ?? "")
       : (definition?.endpoint ?? NVIDIA_HOSTED_NATIVE_ENDPOINT),
+  };
+}
+
+export class HermesNvidiaCredentialRejectedError extends Error {
+  constructor() {
+    super("Hermes NVIDIA credential is invalid or stale.");
+  }
+}
+
+export class HermesNvidiaCredentialVerifierMissingError extends Error {
+  constructor() {
+    super("The installed Hermes image lacks the NVIDIA credential verifier.");
+  }
+}
+
+/** Check the agent's persisted slots against the fresh supervisor generation. */
+export async function verifyHermesNvidiaCredential(
+  entry: SandboxEntry,
+  commandExecutor: OpenShellSandboxBufferedCommandExecutor = createCliOpenShellSandboxCommandExecutor(
+    { hostCwd: REPOSITORY_ROOT },
+  ),
+): Promise<void> {
+  if (!entry.gatewayName || !entry.model) throw new Error("Hermes route identity is missing.");
+  const result = await commandExecutor.runBuffered({
+    sandboxName: entry.name,
+    target: { kind: "named", gatewayName: entry.gatewayName },
+    command: [
+      "/opt/hermes/.venv/bin/python3",
+      "-I",
+      "/usr/local/lib/nemoclaw/hermes-runtime-config-guard.py",
+      "verify-nvidia-credential",
+      "--hermes-dir",
+      "/sandbox/.hermes",
+      "--expected-model",
+      entry.model,
+    ],
+    environment: buildSandboxCommandEnvironment(),
+    timeoutMilliseconds: OPENSHELL_INFERENCE_ROUTE_PROBE_TIMEOUT_MS,
+  });
+  if (
+    result.outcome.kind === "completed" &&
+    result.outcome.exitCode === 1 &&
+    result.stdout.trim() === "rejected=1"
+  ) {
+    throw new HermesNvidiaCredentialRejectedError();
+  }
+  if (
+    result.outcome.kind === "completed" &&
+    result.outcome.exitCode === 2 &&
+    /argument action: invalid choice: 'verify-nvidia-credential'/u.test(result.stderr)
+  ) {
+    throw new HermesNvidiaCredentialVerifierMissingError();
+  }
+  if (
+    result.outcome.kind !== "completed" ||
+    result.outcome.exitCode !== 0 ||
+    result.stdout.trim() !== "verified=1"
+  ) {
+    throw new Error("Hermes NVIDIA credential verification is unavailable.");
+  }
+}
+
+/** Preserve malformed routing intent so status withholds inference rather than falling back. */
+export function hasSwitchyardStatusIntent(entry: SandboxEntry | null | undefined): boolean {
+  if (!entry) return false;
+  try {
+    return switchyardStateForEntry(entry) !== null;
+  } catch {
+    return true;
+  }
+}
+
+/** Keep preflight and the single capable request separate in status evidence. */
+export async function probeSwitchyardStatusInference(input: {
+  entry: SandboxEntry;
+  sandboxName: string;
+  gatewayName?: string;
+  provider: string;
+  model: string;
+  probe?: ProbeSandboxInferenceInvocation;
+  observe?: typeof observeSwitchyardPreflight;
+}): Promise<ProviderHealthStatus> {
+  const result = await verifySwitchyardRequest(
+    input.entry,
+    input.sandboxName,
+    () =>
+      runSandboxInferenceInvocationProbe(
+        {
+          sandboxName: input.sandboxName,
+          gatewayName: input.gatewayName,
+          agentName: "hermes",
+          provider: input.provider,
+          model: input.model,
+          preferredInferenceApi: input.entry.preferredInferenceApi ?? null,
+          nativeProvider: true,
+        },
+        input.probe,
+      ),
+    async (entry, sandboxName) => {
+      if (!input.gatewayName || input.gatewayName !== entry.gatewayName)
+        throw new SwitchyardPreflightError("configuration");
+      return (input.observe ?? observeSwitchyardPreflight)(entry, sandboxName);
+    },
+  );
+  return {
+    ok: result.ok,
+    probed: result.requestSent,
+    providerLabel: "Switchyard verification",
+    endpoint: "",
+    detail: result.detail,
+    probeLabel: "routing verification",
+    subprobes: [
+      {
+        ok: result.preflightOk,
+        probed: true,
+        providerLabel: "Switchyard preflight",
+        endpoint: "",
+        probeLabel: "routing preflight",
+        detail: result.preflightOk
+          ? "Installed routing inputs and provider policy are current."
+          : result.detail,
+      },
+    ],
   };
 }

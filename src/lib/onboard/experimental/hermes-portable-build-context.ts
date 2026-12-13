@@ -13,6 +13,14 @@ import {
 import { prebuildSandboxImageIfEligible } from "../sandbox-prebuild";
 import { HERMES_PORTABLE_BUILD_CONTEXT_FILES } from "./hermes-portable-build-context-files";
 
+// Exact released Switchyard inputs, not permission to fetch arbitrary GitHub assets.
+const SWITCHYARD_ARCHIVES: Readonly<Record<string, string>> = {
+  "https://github.com/NVIDIA/NeMo-Relay-Plugins/releases/download/switchyard-plugin-0.3.0/switchyard-plugin-0.3.0-linux-x86_64.tar.gz":
+    "--checksum=sha256:d0306ee11bf44e1845f24f4fb56e4e11986ef6ac751f3abf303aef9fe1e798d2",
+  "https://github.com/NVIDIA/NeMo-Relay-Plugins/releases/download/switchyard-plugin-0.3.0/switchyard-plugin-0.3.0-linux-arm64.tar.gz":
+    "--checksum=sha256:267c4fa1b0ea07a9fdff019f4791e5042f4f68093ae27a7afb7541d323b2f720",
+};
+
 const CONTEXT_SCHEMA_VERSION = 1 as const;
 const MAX_CONTEXT_ENTRIES = 1024;
 const MAX_CONTEXT_FILE_BYTES = 2 * 1024 * 1024;
@@ -47,11 +55,15 @@ const LOCAL_COPY_SOURCES = [
   "agents/hermes/hermes-wrapper.py",
   "agents/hermes/host/managed-tool-gateway-matrix.json",
   "agents/hermes/image-build-probes.py",
+  "agents/hermes/install-switchyard.py",
+  "agents/hermes/install-switchyard.py",
   // Dockerfile copies the policy into build-time and runtime locations.
   "agents/hermes/managed_policy.py",
   "agents/hermes/managed_policy.py",
   "agents/hermes/mcp-config-transaction.py",
+  "agents/hermes/messaging-constraints.py",
   "agents/hermes/migrate-dashboard-state.py",
+  "agents/hermes/patch-agent-home.py",
   "agents/hermes/patch-auxiliary-token-limit.py",
   "agents/hermes/patch-cron-execution-runtime.py",
   "agents/hermes/patch-cron-restore-drain.py",
@@ -67,9 +79,12 @@ const LOCAL_COPY_SOURCES = [
   "agents/hermes/patch-session-list-preview.py",
   "agents/hermes/plugin/__init__.py",
   "agents/hermes/plugin/plugin.yaml",
+  "agents/hermes/plugin/switchyard_events.py",
+  "agents/hermes/qualify-switchyard-judge.py",
   "agents/hermes/runtime-config-guard.py",
   "agents/hermes/sharp-security-probes.mts",
   "agents/hermes/start.sh",
+  "agents/hermes/switchyard-preflight.py",
   "agents/hermes/validate-cli-adapter.py",
   "agents/hermes/validate-env-secret-boundary.py",
   "nemoclaw-blueprint/",
@@ -77,13 +92,21 @@ const LOCAL_COPY_SOURCES = [
   "scripts/lib/bundled-npm-package.mts",
   "scripts/lib/corporate-ca-runtime.sh",
   "scripts/lib/entrypoint-env-wrapper.sh",
+  "scripts/lib/managed-archive.mts",
+  "scripts/lib/managed-tar8.mts",
+  "scripts/lib/migrate-legacy-layout.py",
+  "scripts/lib/npm-tar8-migration.mts",
   "scripts/lib/openclaw-npm-remediation.mts",
   "scripts/lib/patch-bundled-npm-ip-address.mts",
+  "scripts/lib/patch-bundled-npm-undici.mts",
+  "scripts/lib/patch-npm-archive-ingress.mts",
   "scripts/lib/reviewed-npm-archive.mts",
   "scripts/lib/reviewed-npm-audit.mts",
   "scripts/lib/reviewed-npm-identity.mts",
   "scripts/lib/sandbox-init.sh",
   "scripts/lib/sandbox-rlimits.sh",
+  "scripts/lib/validate-managed-archive.py",
+  "scripts/lib/verify-openclaw-official-plugin.mts",
   "scripts/managed-startup-hold.sh",
   "scripts/patch-bundled-npm-brace-expansion.mts",
   "scripts/patch-bundled-npm-tar.mts",
@@ -92,8 +115,10 @@ const LOCAL_COPY_SOURCES = [
   "ci/reviewed-npm-audit.json",
   "src/lib/actions/sandbox/openshell-child-visible-credentials.v0.0.116.json",
   "src/lib/hermes-managed-route.ts",
+  "src/lib/hermes-switchyard-routing.ts",
   "src/lib/inference/native-local/agent-config.ts",
   "src/lib/core/endpoint-url-safety.ts",
+  "src/lib/inference/native-nvidia/contract.ts",
   "src/lib/inference/native-provider/agent-config.ts",
   "src/lib/inference/native-provider/contract.ts",
   "src/lib/inference/native-provider/hosted.ts",
@@ -102,8 +127,7 @@ const LOCAL_COPY_SOURCES = [
   "src/lib/messaging/channels/googlechat/runtime/hermes-adapter.py",
   "src/lib/tool-disclosure.ts",
   "src/lib/providerless-inference.ts",
-  "tools/mcp-tool-discovery-runtime/npm-cache-seed/tar-7.5.21.tgz",
-  "tools/mcp-tool-discovery-runtime/reviewed-runtime-bundle/managed-startup-direct-image-runtime.bundle",
+  "agents/hermes/managed-startup-image-runtime.bundle",
   "tools/mcp-tool-discovery-runtime/reviewed-runtime-bundle/mcp-tool-discovery/BUNDLED_PACKAGES.json",
   "tools/mcp-tool-discovery-runtime/reviewed-runtime-bundle/mcp-tool-discovery/THIRD_PARTY_LICENSES.txt",
   "tools/mcp-tool-discovery-runtime/reviewed-runtime-bundle/mcp-tool-discovery/mcp-tool-discovery.bundle",
@@ -353,11 +377,22 @@ function parseDockerfileSources(
       const isReviewedPythonArchive = source?.startsWith("https://files.pythonhosted.org/");
       const isReviewedNpmArchive =
         source === reviewedNpm.source && checksum === reviewedNpm.checksum;
+      const isReviewedTarArchive =
+        source === "https://registry.npmjs.org/tar/-/tar-8.1.0.tgz" &&
+        checksum ===
+          "--checksum=sha256:025f45c1ad5cffea5a1a45a95d04212848d57f6e1b7ff49440238acb1f77d7ba";
+      const isReviewedSwitchyardArchive =
+        source !== undefined &&
+        Object.hasOwn(SWITCHYARD_ARCHIVES, source) &&
+        SWITCHYARD_ARCHIVES[source] === checksum;
       if (
         sources.length !== 1 ||
         options.length !== 1 ||
         !/^--checksum=sha256:[a-f0-9]{64}$/u.test(checksum ?? "") ||
-        (!isReviewedPythonArchive && !isReviewedNpmArchive)
+        (!isReviewedPythonArchive &&
+          !isReviewedNpmArchive &&
+          !isReviewedTarArchive &&
+          !isReviewedSwitchyardArchive)
       ) {
         fail("Dockerfile has an unsupported local or unpinned ADD instruction");
       }

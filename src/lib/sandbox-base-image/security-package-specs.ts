@@ -8,8 +8,8 @@ const PINNED_HERMES_BASE_PYTHON_HTMLPARSER_FIX_PACKAGE =
 
 export const SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
   "zlib1g=1:1.3.dfsg+really1.3.1-1+b1+nemoclaw1",
-  "libc6=2.41-12+deb13u4",
-  "libc-bin=2.41-12+deb13u4",
+  "libc6=2.41-12+deb13u6",
+  "libc-bin=2.41-12+deb13u6",
   "bsdutils=1:2.41.5-0+deb13u1",
   "login=1:4.16.0-2+really2.41.5-0+deb13u1",
   "mount=2.41.5-0+deb13u1",
@@ -29,7 +29,7 @@ export const SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
   "vim-common=2:9.2.0858-1",
   "vim-tiny=2:9.2.0858-1",
   "libssh2-1t64=1.11.1-1+deb13u2+nemoclaw2",
-  "libssl3t64=3.5.7-1~deb13u3",
+  "libssl3t64=3.5.10-1~deb13u1",
   CURRENT_PYTHON_HTMLPARSER_FIX_PACKAGE,
   "perl-base=5.44.0-1nemoclaw1",
   "perl=5.44.0-1nemoclaw1",
@@ -48,6 +48,7 @@ export const OPENCLAW_SANDBOX_BASE_SECURITY_PACKAGE_INVENTORY = [
 ] as const;
 
 export const SECURITY_INVENTORY_PROBE_OK = "nemoclaw-security-inventory-ok";
+export const SANDBOX_BASE_NODE_VERSION = "24.22.1";
 
 /** Shared by image builds, CI base selection, and the installed CLI. */
 export function securityInventoryProbe(
@@ -73,6 +74,8 @@ export function securityInventoryProbe(
     'test ! -L "$security_inventory"',
     `test "$(stat -c '%u:%g:%a' "$security_inventory")" = "0:0:444"`,
     comparison,
+    // Node's bundled native libraries are outside dpkg and npm audit coverage.
+    `test "$(node -p 'process.versions.node')" = "${SANDBOX_BASE_NODE_VERSION}"`,
     // Check installed packages after authenticating the complete file contents.
     // A current manifest alongside an obsolete library must not admit a base.
     'while IFS="=" read -r package version; do',

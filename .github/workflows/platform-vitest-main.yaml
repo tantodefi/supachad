@@ -7,6 +7,7 @@ on:
   push:
     branches:
       - main
+      - v0
     paths-ignore:
       - "docs/**"
       - "**/*.md"
@@ -44,7 +45,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "24.18.1"
+          node-version: "24.22.1"
           cache: npm
 
       - name: Install reviewed npm
@@ -112,7 +113,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "24.18.1"
+          node-version: "24.22.1"
           cache: npm
 
       - name: Install reviewed npm
@@ -181,7 +182,7 @@ jobs:
 
   macos-live-e2e:
     name: macOS live E2E
-    if: ${{ github.ref == 'refs/heads/main' }}
+    if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0') }}
     permissions:
       contents: read
       packages: read
@@ -197,7 +198,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "24.18.1"
+          node-version: "24.22.1"
           cache: npm
 
       - name: Install reviewed npm
@@ -273,7 +274,7 @@ jobs:
       matrix:
         include:
           - shard: 1
-            timeout_minutes: 180
+            timeout_minutes: 300
           - shard: 2
             timeout_minutes: 90
           - shard: 3
@@ -424,7 +425,7 @@ jobs:
           Invoke-WslScript -Distro $env:WSL_DISTRO -User root -Script $script
 
       - name: Start the WSL container runtime
-        if: ${{ matrix.shard == 1 && github.ref == 'refs/heads/main' }}
+        if: ${{ matrix.shard == 1 && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0') }}
         shell: powershell
         run: |
           . "$env:TRUSTED_WSL_HELPER"
@@ -461,7 +462,7 @@ jobs:
           }
 
       - name: Run WSL live E2E
-        if: ${{ matrix.shard == 1 && steps.wsl_docker.outputs.docker_ok == 'true' && github.ref == 'refs/heads/main' }}
+        if: ${{ matrix.shard == 1 && steps.wsl_docker.outputs.docker_ok == 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0') }}
         shell: powershell
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -473,6 +474,7 @@ jobs:
         run: |
           . "$env:TRUSTED_WSL_HELPER"
           $workdir = ConvertTo-BashLiteral -Value $env:WSL_WORKDIR
+          $dashboardArtifacts = ConvertTo-BashLiteral -Value "$env:WSL_CHECKOUT_DIR/e2e-artifacts/wsl-dashboard-bind"
           $exports = @(
             'export NVIDIA_INFERENCE_API_KEY=' + (ConvertTo-BashLiteral -Value ([string]$env:NVIDIA_INFERENCE_API_KEY))
             'export GITHUB_TOKEN=' + (ConvertTo-BashLiteral -Value ([string]$env:GITHUB_TOKEN))
@@ -487,20 +489,36 @@ jobs:
           $exports
           test "`$(git rev-parse HEAD)" = "$env:GITHUB_SHA"
           export NEMOCLAW_RUN_LIVE_E2E=1
-          npx vitest run --project e2e-live test/e2e/live/full-e2e.test.ts --silent=false --reporter=default
+          full_e2e_status=0
+          npx vitest run --project e2e-live test/e2e/live/full-e2e.test.ts --silent=false --reporter=default || full_e2e_status=`$?
+          dashboard_status=0
+          E2E_ARTIFACT_DIR=$dashboardArtifacts NEMOCLAW_E2E_DASHBOARD_REMOTE_BIND=1 npx vitest run --project e2e-live test/e2e/live/dashboard-remote-bind.test.ts -t hermes --silent=false --reporter=default || dashboard_status=`$?
+          if [ "`$full_e2e_status" -ne 0 ]; then
+            exit "`$full_e2e_status"
+          fi
+          exit "`$dashboard_status"
           "@
           Invoke-WslScript -Distro $env:WSL_DISTRO -User $env:WSL_TEST_USER -Script $script
 
       - name: Explain skipped WSL live E2E
-        if: ${{ matrix.shard == 1 && (steps.wsl_docker.outputs.docker_ok != 'true' || github.ref != 'refs/heads/main') }}
+        if: ${{ matrix.shard == 1 && (steps.wsl_docker.outputs.docker_ok != 'true' || (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/v0')) }}
         shell: powershell
         run: |
-          if ($env:GITHUB_REF -ne 'refs/heads/main') {
+          if ($env:GITHUB_REF -ne 'refs/heads/main' -and $env:GITHUB_REF -ne 'refs/heads/v0') {
             Write-Host 'The WSL live E2E did not run because this workflow does not test main.'
           } else {
             Write-Host 'The WSL live E2E did not run because Docker is unavailable.'
           }
           Write-Host 'The WSL build and Vitest shard still provide platform evidence.'
+
+      - name: Upload WSL Hermes dashboard evidence
+        if: ${{ always() && matrix.shard == 1 && steps.wsl_docker.outputs.docker_ok == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wsl-hermes-dashboard-evidence
+          path: source/e2e-artifacts/wsl-dashboard-bind
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload WSL E2E log on failure
         if: ${{ matrix.shard == 1 && failure() }}

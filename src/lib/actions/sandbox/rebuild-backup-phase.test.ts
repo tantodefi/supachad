@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import YAML from "yaml";
 
 const mocks = vi.hoisted(() => ({
   abortOpenClawPostRestoreDoctor: vi.fn(),
@@ -36,6 +37,8 @@ vi.mock("./runtime/openclaw-lifecycle", () => ({
   retireOpenClawPostRestoreDoctorForDelete: mocks.retireOpenClawPostRestoreDoctorForDelete,
 }));
 
+import { loadPresetForAgent, resolveAgentBaselinePolicy } from "../../policy";
+import { parseNetworkPolicies } from "../../policy/preset-parsing";
 import {
   type RebuildBackupPhaseInput,
   releaseRebuildSourceOpenClawWindow,
@@ -44,6 +47,19 @@ import {
 } from "./rebuild-backup-phase";
 
 const temporaryDirectories: string[] = [];
+
+/** An older release's policy: npm appended beside the inspected baseline npm route. */
+function conflictingPolicy(): string {
+  const document = YAML.parse(resolveAgentBaselinePolicy("openclaw")!.content) as Record<
+    string,
+    unknown
+  >;
+  document.network_policies = {
+    ...(document.network_policies as Record<string, unknown>),
+    ...parseNetworkPolicies(loadPresetForAgent("npm", { agent: "openclaw" }))!,
+  };
+  return YAML.stringify(document);
+}
 
 beforeEach(() => {
   mocks.abortOpenClawPostRestoreDoctor.mockReset().mockResolvedValue({ ok: true });
@@ -133,6 +149,34 @@ describe("rebuild policy handoff", () => {
     },
   );
 
+  it.each([true, false])(
+    "aborts and reports a rejected source-window release (%s)",
+    async (abortRejects) => {
+      const warning = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const window = { sandboxName: "retained-alpha", kind: "backup" as const };
+      mocks.finishOpenClawBackupQuiesce.mockRejectedValue(new Error("injected release rejection"));
+      mocks.abortOpenClawPostRestoreDoctor.mockImplementation(
+        abortRejects
+          ? () => Promise.reject(new Error("injected abort rejection"))
+          : () => Promise.resolve({ ok: true }),
+      );
+
+      await expect(releaseRebuildSourceOpenClawWindow(window)).resolves.toEqual({
+        ok: false,
+        stage: "release",
+        detail: "injected release rejection",
+      });
+
+      expect(mocks.abortOpenClawPostRestoreDoctor).toHaveBeenCalledExactlyOnceWith(window);
+      const text = warning.mock.calls.flat().join(" ");
+      expect(text).toContain("retained-alpha");
+      expect(text).toContain("recorded gateway");
+      expect(text).toContain("injected release rejection");
+      expect(text).toContain("Preserve this sandbox and its backup");
+      expect(text).toContain(abortRejects ? "injected abort rejection" : "was stopped");
+    },
+  );
+
   it("captures the current OpenShell base policy in a private transaction file", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nemoclaw-rebuild-policy-test-"));
     temporaryDirectories.push(directory);
@@ -187,6 +231,7 @@ describe("rebuild policy handoff", () => {
       expect.any(Function),
       expect.any(Function),
       stoppedNativeState,
+      undefined,
     );
     expect(mocks.beginOpenClawBackupQuiesce).not.toHaveBeenCalled();
   });
@@ -317,5 +362,15 @@ describe("rebuild policy handoff", () => {
       gatewayPort: 8080,
       backupManifest: preparedRecoveryManifest,
     });
+  });
+
+  it("stops before deletion when the captured policy conflicts under current OpenShell (#14323)", async () => {
+    mocks.captureRecordedSandboxBasePolicy.mockReturnValue(conflictingPolicy());
+    const backup = vi.fn(async () => null);
+
+    await expect(runRebuildBackupPhase(input(), backup)).rejects.toThrow(
+      /was not upgraded.*Remove the presets npm.*No sandbox resources were removed/u,
+    );
+    expect(backup).not.toHaveBeenCalled();
   });
 });

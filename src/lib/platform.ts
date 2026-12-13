@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { existsSync as defaultExistsSync } from "node:fs";
+import { existsSync as defaultExistsSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 
 import { dockerSpawnSync } from "./adapters/docker/exec";
 import { isSupportedDockerContextName, isSupportedGatewayDockerHost } from "./domain/docker-host";
@@ -31,6 +32,8 @@ export interface DockerHostDetectionOptions extends PlatformLookupOptions, WslDe
   existsSync?: (filePath: string) => boolean;
   probeDockerHost?: DockerHostProbe;
   resolveDockerContextHost?: DockerContextHostResolver;
+  inspectCurrentDockerContext?: () => { name: string; dockerHost: string } | null;
+  resolveSocketRealPath?: (socketPath: string) => string | null;
 }
 
 export interface DockerHostDetection {
@@ -68,6 +71,80 @@ export interface WindowsProcessTcpListenerProbe {
   processName: string;
   port: number;
   timeoutMs: number;
+  nowMs?: () => number;
+}
+
+// Reserve part of the shared listener probe budget so native fallback still runs if PowerShell stalls.
+const WINDOWS_LISTENER_FALLBACK_RESERVE_MS = 1_000;
+
+function isWindowsLoopbackAddress(address: string): boolean {
+  return address === "127.0.0.1" || address === "::1";
+}
+
+/** Parse matching PIDs from `tasklist.exe /FO CSV /NH` output. */
+export function parseWindowsTasklistPids(output: string, imageName: string): Set<number> {
+  const expectedImage = imageName.toLowerCase();
+  const pids = new Set<number>();
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^"([^"]+)","(\d+)",/.exec(line.trim());
+    if (!match || match[1].toLowerCase() !== expectedImage) continue;
+    const pid = Number(match[2]);
+    if (Number.isSafeInteger(pid) && pid > 0) pids.add(pid);
+  }
+  return pids;
+}
+
+/** Parse local addresses of listening TCP sockets on `port` owned by `processPids` from `netstat.exe -ano`. */
+export function parseWindowsNetstatListenerAddresses(
+  output: string,
+  port: number,
+  processPids: ReadonlySet<number>,
+): string[] {
+  const expectedPort = String(port);
+  const addresses: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const columns = line.trim().split(/\s+/);
+    if (columns.length !== 5 || columns[0] !== "TCP") continue;
+    // Match foreign 0.0.0.0:0 / [::]:0 instead of English LISTENING so non-English Windows works.
+    if (columns[2] !== "0.0.0.0:0" && columns[2] !== "[::]:0") continue;
+    if (!/^\d+$/.test(columns[4])) continue;
+    const pid = Number(columns[4]);
+    if (!processPids.has(pid)) continue;
+    const colonIndex = columns[1].lastIndexOf(":");
+    if (colonIndex <= 0) continue;
+    if (columns[1].slice(colonIndex + 1) !== expectedPort) continue;
+    const rawAddress = columns[1].slice(0, colonIndex);
+    const address =
+      rawAddress.startsWith("[") && rawAddress.endsWith("]") ? rawAddress.slice(1, -1) : rawAddress;
+    if (address) addresses.push(address);
+  }
+  return addresses;
+}
+
+function probeWindowsLoopbackListenersWithNetstat(
+  runCaptureImpl: WindowsInteropCapture,
+  processName: string,
+  port: number,
+  remainingTimeoutMs: () => number,
+): boolean {
+  if (/["\r\n\0]/.test(processName)) return false;
+  const tasklistTimeoutMs = remainingTimeoutMs();
+  if (tasklistTimeoutMs <= 0) return false;
+  const imageName = processName.toLowerCase().endsWith(".exe") ? processName : `${processName}.exe`;
+  const tasklistOutput = runCaptureImpl(
+    ["tasklist.exe", "/FI", `IMAGENAME eq ${imageName}`, "/FO", "CSV", "/NH"],
+    { ignoreError: true, timeout: tasklistTimeoutMs },
+  );
+  const processPids = parseWindowsTasklistPids(tasklistOutput, imageName);
+  if (processPids.size === 0) return false;
+  const netstatTimeoutMs = remainingTimeoutMs();
+  if (netstatTimeoutMs <= 0) return false;
+  const netstatOutput = runCaptureImpl(["netstat.exe", "-ano"], {
+    ignoreError: true,
+    timeout: netstatTimeoutMs,
+  });
+  const addresses = parseWindowsNetstatListenerAddresses(netstatOutput, port, processPids);
+  return addresses.length > 0 && addresses.every(isWindowsLoopbackAddress);
 }
 
 /** Require every matching Windows process listener on a TCP port to use loopback. */
@@ -76,9 +153,24 @@ export function windowsProcessListensOnlyOnLoopback(
   probe: WindowsProcessTcpListenerProbe,
 ): boolean {
   const processName = probe.processName.trim();
-  if (!processName || !Number.isInteger(probe.port) || probe.port < 1 || probe.port > 65_535) {
+  if (
+    !processName ||
+    !Number.isInteger(probe.port) ||
+    probe.port < 1 ||
+    probe.port > 65_535 ||
+    !Number.isFinite(probe.timeoutMs) ||
+    probe.timeoutMs <= 0
+  ) {
     return false;
   }
+  const nowMs = probe.nowMs ?? (() => performance.now());
+  const deadlineMs = nowMs() + probe.timeoutMs;
+  const remainingTimeoutMs = (): number => Math.floor(deadlineMs - nowMs());
+  const fallbackReserveMs = Math.min(
+    WINDOWS_LISTENER_FALLBACK_RESERVE_MS,
+    Math.floor(probe.timeoutMs / 3),
+  );
+  const primaryTimeoutMs = Math.max(1, Math.floor(probe.timeoutMs - fallbackReserveMs));
   const quotedProcessName = `'${processName.replace(/'/g, "''")}'`;
   const script =
     `$processPids = @(Get-Process ${quotedProcessName} -ErrorAction SilentlyContinue | ` +
@@ -87,16 +179,25 @@ export function windowsProcessListensOnlyOnLoopback(
     `Get-NetTCPConnection -LocalPort ${probe.port} -State Listen -ErrorAction SilentlyContinue | ` +
     "Where-Object { $processPids -contains $_.OwningProcess } | " +
     "Select-Object -ExpandProperty LocalAddress }";
-  const addresses = runCaptureImpl(["powershell.exe", "-Command", script], {
-    ignoreError: true,
-    timeout: probe.timeoutMs,
-  })
+  const addresses = runCaptureImpl(
+    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+    {
+      ignoreError: true,
+      timeout: primaryTimeoutMs,
+    },
+  )
     .split(/\r?\n/)
     .map((address) => address.trim())
     .filter(Boolean);
-  return (
-    addresses.length > 0 &&
-    addresses.every((address) => address === "127.0.0.1" || address === "::1")
+  if (addresses.length > 0) {
+    return addresses.every(isWindowsLoopbackAddress);
+  }
+  // Fall back to direct IP Helper tools when WMI/CIM Get-NetTCPConnection returns empty or fails.
+  return probeWindowsLoopbackListenersWithNetstat(
+    runCaptureImpl,
+    processName,
+    probe.port,
+    remainingTimeoutMs,
   );
 }
 
@@ -222,6 +323,69 @@ function resolveDockerContextHost(context: string, source: NodeJS.ProcessEnv): s
   const host = String(result.stdout ?? "").trim();
   if (!host || /[\0\r\n]/u.test(host)) return null;
   return host;
+}
+
+function inspectCurrentDockerContext(
+  source: NodeJS.ProcessEnv,
+  resolveContextHost: DockerContextHostResolver,
+): { name: string; dockerHost: string } | null {
+  // Docker CLI 24.0.7, 2026-10-28: `docker context show` returned `default`.
+  // The existing inspect formatter returned `unix:///var/run/docker.sock`.
+  const result = dockerSpawnSync(["context", "show"], {
+    encoding: "utf-8",
+    env: buildDockerProbeEnv(source, undefined),
+    timeout: DOCKER_PROBE_TIMEOUT_MS,
+    maxBuffer: DOCKER_PROBE_MAX_BUFFER_BYTES,
+  });
+  if (!result || result.error || result.status !== 0) return null;
+  const name = String(result.stdout ?? "").trim();
+  if (name === "default" || !isSupportedDockerContextName(name)) return null;
+  const dockerHost = resolveContextHost(name);
+  return dockerHost ? { name, dockerHost } : null;
+}
+
+function resolveSocketRealPath(socketPath: string): string | null {
+  try {
+    return realpathSync(socketPath);
+  } catch {
+    return null;
+  }
+}
+
+/** Export the CLI's current local endpoint for consumers that do not read Docker contexts. */
+function selectCurrentDockerContext(
+  opts: DockerHostDetectionOptions,
+  env: NodeJS.ProcessEnv,
+): DockerHostDetection | null {
+  try {
+    const current = (
+      opts.inspectCurrentDockerContext ??
+      (() =>
+        inspectCurrentDockerContext(
+          env,
+          opts.resolveDockerContextHost ?? ((name) => resolveDockerContextHost(name, env)),
+        ))
+    )();
+    if (
+      !current ||
+      current.name === "default" ||
+      !isSupportedDockerContextName(current.name) ||
+      !current.dockerHost ||
+      !isSupportedGatewayDockerHost(current.dockerHost)
+    ) {
+      return null;
+    }
+    const dockerHost = current.dockerHost.trim();
+    const socketPath = dockerHost.slice("unix://".length);
+    if (socketPath === "/var/run/docker.sock") return null;
+    const resolvePath = opts.resolveSocketRealPath ?? resolveSocketRealPath;
+    const selectedPath = resolvePath(socketPath);
+    if (!selectedPath || selectedPath === resolvePath("/var/run/docker.sock")) return null;
+    return { dockerHost, source: "context", socketPath: null };
+  } catch {
+    // Context inspection cannot displace a working authority when it fails.
+    return null;
+  }
 }
 
 function probeDockerHost(
@@ -422,10 +586,13 @@ function selectDockerAuthority(opts: DockerHostDetectionOptions = {}): DockerAut
 
   const probe = opts.probeDockerHost ?? ((dockerHost) => probeDockerHost(dockerHost, env));
   const ambient = probe(undefined);
-  // Redirect the CLI away from the host's own default authority only after
-  // observing that the default refuses to answer. A probe that timed out or
-  // never ran is no evidence at all (#10367).
-  if (ambient.reachable || ambient.inconclusive) return { selection: null, conflict: null };
+  if (ambient.inconclusive) return { selection: null, conflict: null };
+  if (ambient.reachable) {
+    // Pin the same daemon for OpenShell, which does not read Docker contexts.
+    return { selection: selectCurrentDockerContext(opts, env), conflict: null };
+  }
+
+  // A failed default probe permits fallback discovery; an inconclusive probe does not.
 
   const fileExists = opts.existsSync ?? defaultExistsSync;
   let selection: DockerHostDetection | null = null;

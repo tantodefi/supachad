@@ -51,7 +51,7 @@ concurrency:
 jobs:
   collect-protected-evidence:
     name: Authenticate native runtime qualification evidence
-    if: github.repository == 'NVIDIA/NemoClaw' && github.ref == 'refs/heads/main'
+    if: github.repository == 'NVIDIA/NemoClaw' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -70,12 +70,19 @@ jobs:
             src/lib/onboard/runtime-provider/native-qualification-authority.ts
             test/e2e/registry/native-runtime-qualification.ts
             tools/e2e/native-runtime-qualification-collector.mts
+            scripts/patch-bundled-npm-tar.mts
+            scripts/lib/bundled-npm-package.mts
+            scripts/lib/patch-npm-archive-ingress.mts
+            scripts/lib/managed-archive.mts
+            scripts/lib/managed-tar8.mts
+            scripts/lib/npm-tar8-migration.mts
+            scripts/lib/validate-managed-archive.py
           sparse-checkout-cone-mode: false
 
       - name: Set up pinned Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 24.18.1
+          node-version: 24.22.1
 
       - name: Install reviewed npm
         uses: ./trusted/.github/actions/setup-reviewed-npm

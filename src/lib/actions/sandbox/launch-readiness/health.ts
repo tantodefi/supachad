@@ -1,11 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import {
+  observeSwitchyardPreflight,
+  switchyardStateForEntry,
+} from "../../../onboard/switchyard/preflight";
+import type { OpenShellProviderAdapter } from "../../../adapters/openshell/provider-adapter";
+
 import { normalizeNativeLocalProviderAttachment } from "../../../inference/native-local/contract";
-import { verifyNativeLocalStatusAttachment } from "../inference-route-health";
+import {
+  verifyNativeLocalStatusAttachment,
+  verifyNativeNvidiaStatusAttachment,
+  verifyNativeHostedStatusAttachment,
+} from "../inference-route-health";
 
 import { captureOpenshell } from "../../../adapters/openshell/runtime";
-import { createCliOpenShellProviderAdapter } from "../../../adapters/openshell/provider-adapter-cli";
 import type { OpenShellSandboxBufferedCommandExecutor } from "../../../adapters/openshell/sandbox-command";
 import {
   OPENSHELL_INFERENCE_ROUTE_PROBE_TIMEOUT_MS,
@@ -16,6 +25,7 @@ import { isTerminalAgent, listAgents, loadAgent } from "../../../agent/defs";
 import * as agentRuntime from "../../../agent/runtime";
 import { isOpenRouterRuntimeAdapterModelsRoute404 } from "../../../inference/openrouter";
 import { runAgentSmokeCommands } from "../../../agent/terminal-smoke";
+import { checkTerminalAgentVersion } from "../../../agent/terminal-version-drift";
 import {
   observeSandboxOnGateway,
   type SandboxRecreateObserver,
@@ -23,13 +33,10 @@ import {
 import type { SandboxEntry } from "../../../state/registry";
 import {
   normalizeNativeNvidiaProviderAttachment,
-  verifyNativeNvidiaProviderAttachment,
   type NativeNvidiaProviderAttachment,
 } from "../../../inference/native-nvidia";
 import type { NativeProviderAttachment } from "../../../inference/native-provider/contract";
 import { recordedNativeProviderAttachment } from "../../../inference/native-provider/recorded-selection";
-import { fixedNativeProviderForAttachment } from "../../../inference/native-provider/fixed";
-import { nativeProviderLifecycle } from "../../../inference/native-provider";
 import { createSynchronousCliOpenShellInferenceRouteObserver } from "../../../adapters/openshell/inference-route-cli";
 import type { OpenShellInferenceRouteObserver } from "../../../adapters/openshell/inference-route";
 import {
@@ -38,7 +45,10 @@ import {
   parseSandboxInferenceRouteProbeResult,
 } from "../connect-inference-route-probe";
 import { areSandboxLaunchForwardsHealthy } from "../forward-recovery";
-import { runSandboxInferenceInvocationProbe } from "../inference-route-health";
+import {
+  isTransientInferenceInvocationFailure,
+  runSandboxInferenceInvocationProbe,
+} from "../inference-route-health";
 import {
   isSandboxGatewayHttpReachableForStatus,
   isSandboxGatewayRunningForStatus,
@@ -67,6 +77,8 @@ export type LaunchReadinessObservationStage =
   | "inference-route";
 
 export interface LaunchReadinessHealthDeps {
+  switchyardProviderAdapter?: OpenShellProviderAdapter;
+  switchyardPreflight?: typeof observeSwitchyardPreflight;
   listAgents?: typeof listAgents;
   loadAgent?: typeof loadAgent;
   capture?: LaunchReadinessBoundCapture;
@@ -124,6 +136,10 @@ export function createBoundLaunchReadinessDeps(
         timeout: options?.timeout ?? OPENSHELL_PROBE_TIMEOUT_MS,
       }),
     inferenceRouteObserver: createLaunchReadinessInferenceRouteObserver(capture),
+    switchyardPreflight: (entry, sandboxName) =>
+      observeSwitchyardPreflight(entry, sandboxName, {
+        providerCommand: (args, options) => capture(args, options),
+      }),
     observeSandbox: (target) => observeSandboxOnGateway(target, capture),
     gatewayHealth: (sandboxName, gatewayName) =>
       isSandboxGatewayHttpReachableForStatus(sandboxName, gatewayName, {
@@ -144,6 +160,34 @@ export class LaunchReadinessObservationError extends Error {
   ) {
     super(category);
   }
+}
+
+// Log only protocol fields, never endpoint URLs, response bodies, or command output.
+function failInferenceInvocation(
+  result: Extract<Awaited<ReturnType<typeof runSandboxInferenceInvocationProbe>>, { ok: false }>,
+): never {
+  const httpStatus =
+    result.httpStatus !== null &&
+    Number.isInteger(result.httpStatus) &&
+    result.httpStatus >= 100 &&
+    result.httpStatus < 600
+      ? result.httpStatus
+      : "unknown";
+  const curlExit =
+    /^sandbox inference invocation probe exited with status ([0-9]{1,3})$/.exec(
+      result.detail,
+    )?.[1] ?? "unknown";
+  const response =
+    result.detail === "sandbox inference invocation probe returned an invalid response body"
+      ? "invalid"
+      : result.detail === "sandbox inference invocation probe could not run" ||
+          result.detail === "sandbox inference invocation probe was unavailable"
+        ? "unavailable"
+        : "unverified";
+  console.error(
+    `  Inference request failed: HTTP ${httpStatus}; curl_exit=${curlExit}; timed_out=${String(result.timedOut === true)}; response=${response}.`,
+  );
+  throw new LaunchReadinessObservationError("health", "inference request");
 }
 
 /** The required observation could not produce authoritative evidence. */
@@ -222,13 +266,40 @@ export function getNativeProviderAttachment(entry: SandboxEntry): NativeProvider
   return recordedNativeProviderAttachment(entry) ?? null;
 }
 
+export function hasRecordedNativeNvidiaAttachment(entry: SandboxEntry): boolean {
+  return (
+    normalizeNativeNvidiaProviderAttachment(entry.nativeNvidiaProviderAttachment) !== undefined
+  );
+}
+
+function launchSwitchyardState(entry: SandboxEntry) {
+  try {
+    return switchyardStateForEntry(entry);
+  } catch {
+    throw new LaunchReadinessObservationError("config");
+  }
+}
+
 export async function requireNativeInferenceHealth(input: {
   sandboxName: string;
   gatewayName: string;
   agentName?: string;
   entry: SandboxEntry;
   deps: LaunchReadinessHealthDeps;
+  allowTransientNvidiaInvocation?: boolean;
+  switchyardBaseline?: string;
 }): Promise<boolean> {
+  if (launchSwitchyardState(input.entry)) {
+    if (input.entry.gatewayName !== input.gatewayName) throw new LaunchReadinessEvidenceError();
+    const observe = input.deps.switchyardPreflight ?? observeSwitchyardPreflight;
+    const deps = { providerAdapter: input.deps.switchyardProviderAdapter };
+    const before =
+      input.switchyardBaseline ?? (await observe(input.entry, input.sandboxName, deps));
+    if ((await observe(input.entry, input.sandboxName, deps)) !== before) {
+      throw new LaunchReadinessObservationError("identity");
+    }
+    return true;
+  }
   if (input.entry.nativeLocalProviderAttachment !== undefined) {
     const expected = normalizeNativeLocalProviderAttachment(
       input.entry.nativeLocalProviderAttachment,
@@ -256,7 +327,7 @@ export async function requireNativeInferenceHealth(input: {
       preferredInferenceApi: "openai-completions",
       nativeLocalProviderAttachment: expected,
     });
-    if (!result.ok) throw new LaunchReadinessObservationError("health", "inference request");
+    if (!result.ok) failInferenceInvocation(result);
     return true;
   }
   const expected = getNativeProviderAttachment(input.entry);
@@ -265,35 +336,18 @@ export async function requireNativeInferenceHealth(input: {
   const model = normalizedString(input.entry.model);
   if (!provider || !model) throw new LaunchReadinessEvidenceError();
   const nvidia = normalizeNativeNvidiaProviderAttachment(expected);
-  if (nvidia && input.deps.verifyNativeNvidiaAttachment) {
-    await input.deps.verifyNativeNvidiaAttachment({
+  if (nvidia)
+    await (input.deps.verifyNativeNvidiaAttachment ?? verifyNativeNvidiaStatusAttachment)({
       sandboxName: input.sandboxName,
       gatewayName: input.gatewayName,
       expected: nvidia,
     });
-  } else if (nvidia) {
-    await verifyNativeNvidiaProviderAttachment({
-      adapter: createCliOpenShellProviderAdapter(),
-      target: { kind: "named", gatewayName: input.gatewayName },
-      sandboxName: input.sandboxName,
-      expected: nvidia,
-    });
-  } else if (input.deps.verifyNativeHostedAttachment) {
-    await input.deps.verifyNativeHostedAttachment({
+  else
+    await (input.deps.verifyNativeHostedAttachment ?? verifyNativeHostedStatusAttachment)({
       sandboxName: input.sandboxName,
       gatewayName: input.gatewayName,
       expected,
     });
-  } else {
-    await nativeProviderLifecycle(
-      fixedNativeProviderForAttachment(expected),
-    ).verifyNativeProviderAttachment({
-      adapter: createCliOpenShellProviderAdapter(),
-      target: { kind: "named", gatewayName: input.gatewayName },
-      sandboxName: input.sandboxName,
-      expected,
-    });
-  }
   const invocation = await (
     input.deps.inferenceInvocationProbe ?? runSandboxInferenceInvocationProbe
   )({
@@ -307,7 +361,15 @@ export async function requireNativeInferenceHealth(input: {
     ...(expected.endpointUrl ? { nativeEndpointUrl: expected.endpointUrl } : {}),
   });
   if (!invocation.ok) {
-    throw new LaunchReadinessObservationError("health", "inference request");
+    if (
+      nvidia &&
+      input.allowTransientNvidiaInvocation === true &&
+      isTransientInferenceInvocationFailure(invocation)
+    ) {
+      console.error(`  Warning: NVIDIA inference is degraded (${invocation.detail}).`);
+      return true;
+    }
+    failInferenceInvocation(invocation);
   }
   return true;
 }
@@ -345,6 +407,12 @@ export async function requireLaunchSemanticHealth(
   inferenceConfigured: boolean,
   deps: LaunchReadinessHealthDeps,
 ): Promise<void> {
+  const switchyardBaseline = launchSwitchyardState(entry)
+    ? await (deps.switchyardPreflight ?? observeSwitchyardPreflight)(entry, sandboxName, {
+        providerAdapter: deps.switchyardProviderAdapter,
+      })
+    : undefined;
+
   if (agentName === "langchain-deepagents-code" && !inferenceConfigured) {
     recordLaunchReadinessObservationFailure(deps, "inference-route");
     throw new LaunchReadinessEvidenceError();
@@ -360,6 +428,17 @@ export async function requireLaunchSemanticHealth(
       const trustedExit = smoke.output?.match(/(?:^|\n)NEMOCLAW_AGENT_SMOKE_EXIT:(\d+)(?:\n|$)/);
       if (!trustedExit) throw new LaunchReadinessEvidenceError();
       throw new LaunchReadinessObservationError("health");
+    }
+    if (agent.expectedVersion) {
+      if (!deps.commandExecutor) throw new LaunchReadinessEvidenceError();
+      const version = await checkTerminalAgentVersion(
+        sandboxName,
+        agent,
+        deps.commandExecutor,
+        gatewayName,
+      );
+      if (version.status === "unverified") throw new LaunchReadinessEvidenceError();
+      if (version.status === "stale") throw new LaunchReadinessObservationError("health");
     }
   } else {
     const gatewayStartedAt = performance.now();
@@ -407,21 +486,30 @@ export async function requireLaunchSemanticHealth(
   }
   if (inferenceConfigured) {
     const inferenceStartedAt = performance.now();
-    if (getNativeProviderAttachment(entry) || entry.nativeLocalProviderAttachment !== undefined) {
+    if (
+      getNativeProviderAttachment(entry) ||
+      entry.nativeLocalProviderAttachment !== undefined ||
+      entry.hermesSwitchyard !== undefined ||
+      (agentName === "hermes" && entry.workload?.kind === "managed-image")
+    ) {
+      let fallbackToGeneric = false;
       try {
-        await requireNativeInferenceHealth({
+        const native = await requireNativeInferenceHealth({
           sandboxName,
           gatewayName,
           agentName,
           entry,
           deps,
+          switchyardBaseline,
         });
-        return;
+        if (native) return;
+        fallbackToGeneric = true;
       } catch (error) {
         recordLaunchReadinessObservationFailure(deps, "inference-route");
         throw error;
       } finally {
-        recordObservationTiming(deps, "inference-route", inferenceStartedAt);
+        if (!fallbackToGeneric)
+          recordObservationTiming(deps, "inference-route", inferenceStartedAt);
       }
     }
     let inference: ReturnType<typeof parseSandboxInferenceRouteProbeResult>;
@@ -468,7 +556,7 @@ export async function requireLaunchSemanticHealth(
       }
       if (invocation.ok) return;
       recordLaunchReadinessObservationFailure(deps, "inference-route");
-      throw new LaunchReadinessObservationError("health", "inference request");
+      failInferenceInvocation(invocation);
     }
     if (inference.broken || (inference.httpStatus >= 100 && inference.httpStatus < 600)) {
       recordLaunchReadinessObservationFailure(deps, "inference-route");

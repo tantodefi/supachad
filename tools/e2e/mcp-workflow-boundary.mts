@@ -59,7 +59,7 @@ const DEV_ARTIFACT_TRUSTED_CHECKOUT = ".trusted-openshell-dev-artifact";
 const DEV_ARTIFACT_COPY_HELPER = ".github/scripts/copy-openshell-dev-asset.sh";
 const DEV_ARTIFACT_TOOL_PATHS =
   "scripts/install-openshell.sh\ntools/e2e/openshell-dev-artifact.mts\n";
-const DEV_ARTIFACT_TRUSTED_PATHS = `.github/actions/setup-reviewed-npm\nci/reviewed-npm-audit.json\nscripts/lib/npm-diagnostics.sh\nscripts/lib/reviewed-npm-audit.mts\n${DEV_ARTIFACT_TOOL_PATHS}`;
+const DEV_ARTIFACT_TRUSTED_PATHS = `.github/actions/setup-reviewed-npm\nci/reviewed-npm-audit.json\nscripts/lib/npm-diagnostics.sh\nscripts/lib/reviewed-npm-audit.mts\n${DEV_ARTIFACT_TOOL_PATHS}scripts/patch-bundled-npm-tar.mts\nscripts/lib/bundled-npm-package.mts\nscripts/lib/patch-npm-archive-ingress.mts\nscripts/lib/managed-archive.mts\nscripts/lib/managed-tar8.mts\nscripts/lib/npm-tar8-migration.mts\nscripts/lib/validate-managed-archive.py\n`;
 const DEV_ARTIFACT_SHARD_TRUSTED_PATHS = `${DEV_ARTIFACT_COPY_HELPER}\n.github/scripts/docker-auth-cleanup.sh\n${DEV_ARTIFACT_TOOL_PATHS}`;
 const DEV_ARTIFACT_TRUSTED_TOOL = `\${{ github.workspace }}/${DEV_ARTIFACT_TRUSTED_CHECKOUT}/${DEV_ARTIFACT_TOOL}`;
 const DEV_ARTIFACT_TRUSTED_COPY_HELPER = `\${{ github.workspace }}/${DEV_ARTIFACT_TRUSTED_CHECKOUT}/${DEV_ARTIFACT_COPY_HELPER}`;
@@ -215,7 +215,7 @@ function validateJobIdentity(
     JSON.stringify(jobNeeds(job)),
     JSON.stringify(
       jobName === "mcp-bridge-dev"
-        ? ["base-image-publication", "generate-matrix", DEV_ARTIFACT_JOB]
+        ? ["base-image-publication", "generate-matrix", DEV_ARTIFACT_JOB, REVIEWED_SDK_ARTIFACT_JOB]
         : ["base-image-publication", "generate-matrix", REVIEWED_SDK_ARTIFACT_JOB],
     ),
     `${jobName} must depend on its reviewed artifact producers`,
@@ -303,6 +303,7 @@ function validateJobIdentity(
   }
 }
 
+/** Reject MCP jobs that expand token access or change trusted checkout and execution boundaries. */
 function validateJobSecurity(
   errors: string[],
   jobName: string,
@@ -318,8 +319,8 @@ function validateJobSecurity(
     }
   }
   const permissions = asRecord(job.permissions);
-  if (Object.keys(permissions).sort().join(",") !== "contents" || permissions.contents !== "read") {
-    errors.push(`${jobName} must use only contents:read permissions`);
+  if (!hasExactEntries(permissions, { contents: "read", "pull-requests": "read" })) {
+    errors.push(`${jobName} must use only contents:read and pull-requests:read permissions`);
   }
 
   const checkouts = asSteps(job).filter((step) =>
@@ -620,11 +621,15 @@ function validateJobExecution(
     const devCleanup = namedStep(job, DEV_DOCKER_CLEANUP_NAME);
     const dockerAuth = namedStep(job, "Authenticate to Docker Hub");
     const prepare = namedStep(job, "Prepare E2E workspace");
+    const sdkDownload = namedStep(job, REVIEWED_SDK_DOWNLOAD_NAME);
+    const sdkInstall = namedStep(job, REVIEWED_OPEN_SHELL_SDK_INSTALL_STEP);
     const reviewedNpm = namedStep(job, "Install reviewed npm for trusted OpenShell verification");
     const trustedNodeSetup = namedStep(job, DEV_TRUSTED_NODE_SETUP_NAME);
     const trustedNodeSetupIndex = steps.indexOf(trustedNodeSetup);
     const dockerAuthIndex = steps.indexOf(dockerAuth);
     const prepareIndex = steps.indexOf(prepare);
+    const sdkDownloadIndex = steps.indexOf(sdkDownload);
+    const sdkInstallIndex = steps.indexOf(sdkInstall);
     const trustedCheckoutIndex = steps.indexOf(trustedCheckout);
     const installIndex = steps.indexOf(install);
     const restoreCliIndex = steps.indexOf(restoreCli);
@@ -639,15 +644,17 @@ function validateJobExecution(
     requireEqual(
       errors,
       reviewedNpm.uses,
-      "NVIDIA/NemoClaw/.github/actions/setup-reviewed-npm@98669f24d35f18e49b6b2769cd68709509ea24f2",
+      "NVIDIA/NemoClaw/.github/actions/setup-reviewed-npm@eb615c2bfe9c30959cd809702ee383398ce728bd",
       "mcp-bridge-dev must install reviewed npm from the immutable trusted action",
     );
     if (
       dockerAuthIndex !== trustedNodeSetupIndex + 2 ||
       steps.indexOf(reviewedNpm) !== dockerAuthIndex + 1 ||
       trustedCheckoutIndex !== dockerAuthIndex + 2 ||
-      prepareIndex !== installIndex + 1 ||
-      restoreCliIndex !== prepareIndex + 1 ||
+      sdkDownloadIndex !== installIndex + 1 ||
+      prepareIndex !== sdkDownloadIndex + 1 ||
+      sdkInstallIndex !== prepareIndex + 1 ||
+      restoreCliIndex !== sdkInstallIndex + 1 ||
       trustedInstallSequence.some((step, offset) => steps[dockerAuthIndex + 1 + offset] !== step)
     ) {
       errors.push(
@@ -665,9 +672,10 @@ function validateJobExecution(
       errors.push("mcp-bridge-dev must preserve every reviewed step through trusted installation");
     }
     if (
+      sdkDownloadIndex < 0 ||
       prepareIndex < 0 ||
       restoreCliIndex < prepareIndex ||
-      contentSha256(steps.slice(prepareIndex, restoreCliIndex + 1)) !==
+      contentSha256(steps.slice(sdkDownloadIndex, restoreCliIndex + 1)) !==
         MCP_DEV_POST_INSTALL_TRANSITION_CONTENT_SHA256
     ) {
       errors.push(
@@ -928,8 +936,8 @@ function validateCredentialWindowJob(
   requireEqual(
     errors,
     JSON.stringify(jobNeeds(job)),
-    JSON.stringify(["base-image-publication", "generate-matrix"]),
-    `${CREDENTIAL_WINDOW_JOB} must depend on publication and matrix generation`,
+    JSON.stringify(["base-image-publication", "generate-matrix", REVIEWED_SDK_ARTIFACT_JOB]),
+    `${CREDENTIAL_WINDOW_JOB} must depend on publication, matrix generation, and SDK packaging`,
   );
   requireEqual(
     errors,

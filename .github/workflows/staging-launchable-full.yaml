@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   test:
-    if: ${{ github.repository == 'NVIDIA/NemoClaw' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.repository == 'NVIDIA/NemoClaw' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0') && github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 175
     steps:
@@ -44,6 +44,13 @@ jobs:
             vitest.config.ts
             oxlint.config.ts
             oxfmt.config.ts
+            scripts/patch-bundled-npm-tar.mts
+            scripts/lib/bundled-npm-package.mts
+            scripts/lib/patch-npm-archive-ingress.mts
+            scripts/lib/managed-archive.mts
+            scripts/lib/managed-tar8.mts
+            scripts/lib/npm-tar8-migration.mts
+            scripts/lib/validate-managed-archive.py
           sparse-checkout-cone-mode: false
 
       - name: Authorize maintainer dispatch
@@ -64,7 +71,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "24.18.1"
+          node-version: "24.22.1"
           cache: npm
 
       - name: Install reviewed npm

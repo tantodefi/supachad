@@ -54,6 +54,8 @@ import {
   removeBaselineEntryFromPolicy,
 } from "./baseline-exclusion";
 import {
+  revokeTavilyProviders,
+  hasTavilyEgress,
   inspectGatewayPresetNames,
   inspectPresetContentGatewayState,
   recordPolicyResult,
@@ -1622,6 +1624,11 @@ function restoreOpenClawNpmCompatibility(
   return YAML.stringify(updated);
 }
 
+/** Registered agent for a sandbox; unregistered and legacy rows are OpenClaw. */
+export function getSandboxAgentName(sandboxName: string): string {
+  return registry.getSandbox(sandboxName)?.agent || "openclaw";
+}
+
 function resolveSandboxOpenClawNpmBaseline(sandboxName: string): string | null {
   const sandbox = registry.getSandbox(sandboxName);
   // Legacy and unregistered rows historically use OpenClaw preset content.
@@ -1867,7 +1874,7 @@ async function removePreset(
   }
 
   const operation = `remove policy preset '${presetName}'`;
-  const context = await inspectLivePolicyForMutation(
+  let context = await inspectLivePolicyForMutation(
     sandboxName,
     operation,
     options.runtimeSelection?.gatewayName,
@@ -1897,6 +1904,54 @@ async function removePreset(
     return false;
   }
 
+  let revalidateTavilyIdentity: (() => void) | undefined;
+  if (!isCustom && presetName === "tavily") {
+    try {
+      revalidateTavilyIdentity = await revokeTavilyProviders(
+        sandboxName,
+        context.gatewayName,
+        registry,
+        context.runtimeSelection,
+      );
+      // Detachment changes provider composition. Capture a fresh policy boundary.
+      context = await preparePolicyMutationContext(
+        sandboxName,
+        operation,
+        context.gatewayName,
+        context.runtimeSelection,
+      );
+      revalidateTavilyIdentity();
+    } catch {
+      recordPolicyResult(sandboxName, "failed", "partial", "unavailable");
+      console.error(
+        "  Tavily removal is incomplete: provider revocation could not be verified. Inspect sandbox attachments before retrying.",
+      );
+      return false;
+    }
+  }
+  const verifyTavilyRemoval = async (): Promise<boolean> => {
+    if (!revalidateTavilyIdentity) return true;
+    try {
+      revalidateTavilyIdentity();
+      const observed = await preparePolicyMutationContext(
+        sandboxName,
+        operation,
+        context.gatewayName,
+        context.runtimeSelection,
+      );
+      revalidateTavilyIdentity();
+      if (hasTavilyEgress(observed.inspection.effectivePolicy))
+        throw new Error("Overlapping grant remains.");
+      return true;
+    } catch {
+      recordPolicyResult(sandboxName, "failed", "partial", "unavailable");
+      console.error(
+        "  Tavily removal is incomplete: effective policy is unreadable or still permits Tavily. Inspect remaining rules and attachments.",
+      );
+      return false;
+    }
+  };
+
   let openClawNpmBaseline: string | null = null;
   if (!isCustom && presetName === "npm") {
     try {
@@ -1916,12 +1971,15 @@ async function removePreset(
     classifyPresetEntries(currentPolicy, presetEntries) === "absent" &&
     policyDocumentsMatch(currentPolicy, mergePresetIntoPolicy(currentPolicy, presetEntries));
   if (supersededByPersonal) {
+    if (!(await verifyTavilyRemoval())) return false;
     console.log(`  Preset '${presetName}' is already absent from the live OpenShell policy.`);
     recordPolicyResult(sandboxName, "no_change", "unchanged");
     return true;
   }
 
-  let updated = removePresetFromPolicy(currentPolicy, presetEntries);
+  const removalPolicy = currentPolicyFromMutationContext(context);
+  if (!removalPolicy) return false;
+  let updated = removePresetFromPolicy(removalPolicy, presetEntries);
   if (!isCustom && (presetName === "teams" || presetName === "outlook")) {
     try {
       const teamsActive =
@@ -1947,6 +2005,7 @@ async function removePreset(
   updated = normalizePersonalOpenInternetPolicy(updated);
 
   if (updated === currentPolicy) {
+    if (!(await verifyTavilyRemoval())) return false;
     console.log(`  Preset '${presetName}' is already absent from the live OpenShell policy.`);
     recordPolicyResult(sandboxName, "no_change", "unchanged");
     return true;
@@ -1968,6 +2027,7 @@ async function removePreset(
   ) {
     return false;
   }
+  if (!(await verifyTavilyRemoval())) return false;
   console.log(`  Removed preset: ${presetName}`);
   return true;
 }
@@ -3095,7 +3155,137 @@ async function selectFromList(
 }
 
 export type { ExternalPolicyPreset };
+
+// Rebuild policy check for policies composed by older releases (#14323).
+
+interface EndpointTlsConflict {
+  readonly host: string;
+  readonly port: string;
+  readonly policyKeys: readonly string[];
+}
+
+/**
+ * Find hosts that two policy entries route on the same port with different TLS
+ * handling. Current OpenShell refuses such a policy when it creates a sandbox;
+ * policies captured from older releases can contain one.
+ */
+function findEndpointTlsConflicts(networkPolicies: PolicyObject): EndpointTlsConflict[] {
+  const routes = new Map<string, Map<string, Set<string>>>();
+  for (const [policyKey, entry] of Object.entries(networkPolicies)) {
+    if (!isPolicyObject(entry) || !Array.isArray(entry.endpoints)) continue;
+    for (const endpoint of entry.endpoints) {
+      if (!isPolicyObject(endpoint) || typeof endpoint.host !== "string") continue;
+      const tls = typeof endpoint.tls === "string" && endpoint.tls ? endpoint.tls : "auto";
+      const ports = Array.isArray(endpoint.ports) ? endpoint.ports : [endpoint.port];
+      for (const port of ports) {
+        if (typeof port !== "number" && typeof port !== "string") continue;
+        const route = `${endpoint.host.replace(/\.$/u, "").toLowerCase()}:${port}`;
+        const byTls = routes.get(route) ?? new Map<string, Set<string>>();
+        byTls.set(tls, (byTls.get(tls) ?? new Set<string>()).add(policyKey));
+        routes.set(route, byTls);
+      }
+    }
+  }
+  return [...routes]
+    .filter(([, byTls]) => byTls.size > 1)
+    .map(([route, byTls]) => ({
+      host: route.slice(0, route.lastIndexOf(":")),
+      port: route.slice(route.lastIndexOf(":") + 1),
+      policyKeys: [...new Set([...byTls.values()].flatMap((keys) => [...keys]))].sort(),
+    }));
+}
+
+/** Narrow only reviewed OpenClaw preset entries in a retained legacy policy. */
+function narrowRetainedRebuildPolicy(
+  policy: string,
+  agentName?: string | null,
+): { policy: string; removedPresets: string[] } | null {
+  if (agentName && agentName !== "openclaw") return null;
+  const document = YAML.parse(policy);
+  if (!isPolicyDocument(document) || !isPolicyObject(document.network_policies)) return null;
+  const networkPolicies = document.network_policies;
+  const conflicts = findEndpointTlsConflicts(networkPolicies);
+  if (conflicts.length === 0) return null;
+  const involved = new Set(conflicts.flatMap(({ policyKeys }) => policyKeys));
+  const removedPresets: string[] = [];
+  for (const [name, key] of [
+    ["brew", "brew"],
+    ["npm", "npm_yarn"],
+    ["openclaw-pricing", "openclaw-pricing"],
+  ] as const) {
+    if (!involved.has(key) || !Object.hasOwn(networkPolicies, key)) continue;
+    const reviewed = parseNetworkPolicies(loadPresetForAgent(name, { agent: "openclaw" }))?.[key];
+    if (!isPolicyObject(reviewed)) return null;
+    const legacy = structuredClone(reviewed);
+    if (name === "brew" && Array.isArray(legacy.endpoints)) {
+      for (const endpoint of legacy.endpoints) {
+        if (
+          isPolicyObject(endpoint) &&
+          (endpoint.host === "github.com" || endpoint.host === "raw.githubusercontent.com")
+        ) {
+          endpoint.tls = "skip";
+        }
+      }
+    }
+    if (
+      !isDeepStrictEqual(networkPolicies[key], reviewed) &&
+      !(name === "brew" && isDeepStrictEqual(networkPolicies[key], legacy))
+    ) {
+      return null;
+    }
+    delete networkPolicies[key];
+    removedPresets.push(name);
+  }
+  if (removedPresets.length === 0 || findEndpointTlsConflicts(networkPolicies).length > 0) {
+    return null;
+  }
+  return { policy: YAML.stringify(document), removedPresets };
+}
+
+/**
+ * Explain why a captured policy cannot be used to recreate a sandbox, or
+ * return null when it can. The sandbox is left untouched; the user removes the
+ * presets involved, reruns the upgrade, and adds them back.
+ */
+function describeRebuildPolicyConflicts(
+  sandboxName: string,
+  policy: string,
+  agentName?: string | null,
+): string | null {
+  const networkPolicies = parseNetworkPolicies(policy);
+  if (!networkPolicies) return null;
+  const conflicts = findEndpointTlsConflicts(networkPolicies);
+  if (conflicts.length === 0) return null;
+  const agent = agentName || "openclaw";
+  const liveKeys = new Set(Object.keys(networkPolicies));
+  const baselineKeys = new Set(
+    Object.keys(parseNetworkPolicies(resolveAgentBaselinePolicy(agent)?.content) ?? {}),
+  );
+  const presetByKey = new Map<string, string>();
+  for (const preset of listPresets({ agent })) {
+    const keys = parsePresetPolicyKeys(loadPresetForAgent(preset.name, { agent, sandboxName }));
+    if (keys.length === 0 || !keys.every((key) => liveKeys.has(key))) continue;
+    for (const key of keys) presetByKey.set(key, preset.name);
+  }
+  const involved = [...new Set(conflicts.flatMap((conflict) => conflict.policyKeys))];
+  const presets = [...new Set(involved.flatMap((key) => presetByKey.get(key) ?? []))].sort();
+  const custom = involved.filter((key) => !presetByKey.has(key) && !baselineKeys.has(key));
+  const routes = conflicts
+    .map(({ host, port, policyKeys }) => `${host}:${port} (${policyKeys.join(", ")})`)
+    .join("; ");
+  const steps = [
+    presets.length > 0
+      ? `Remove the presets ${presets.join(", ")} with \`nemoclaw ${sandboxName} policy remove <preset> --yes\`, rerun the upgrade, then add them back with \`nemoclaw ${sandboxName} policy add <preset> --yes\`.`
+      : null,
+    custom.length > 0 ? `Change or remove the custom policy entries ${custom.join(", ")}.` : null,
+  ].filter(Boolean);
+  return `Sandbox '${sandboxName}' was not upgraded: its network policy routes the same host and port with different TLS settings (${routes}), which the current OpenShell refuses. NemoClaw kept the sandbox and its policy unchanged. ${steps.join(" ")}`.trim();
+}
+
 export {
+  describeRebuildPolicyConflicts,
+  findEndpointTlsConflicts,
+  narrowRetainedRebuildPolicy,
   applyPreset,
   applyPresetContent,
   applyPresets,
@@ -3120,6 +3310,7 @@ export {
   listPresets,
   listSetupPolicyPresets,
   loadPreset,
+  loadPresetForAgent,
   loadPresetForSandbox,
   loadPresetFromFile,
   logOpenClawNpmCompatibilityDisclosure,
