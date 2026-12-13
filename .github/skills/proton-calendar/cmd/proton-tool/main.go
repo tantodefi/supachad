@@ -136,7 +136,7 @@ func login(ctx context.Context) (*proton.Manager, *proton.Client) {
 	// without a rebuild via PROTON_APP_VERSION.
 	appVersion := os.Getenv("PROTON_APP_VERSION")
 	if appVersion == "" {
-		appVersion = "web-mail@5.0.136.4"
+		appVersion = "web-mail@5.0.145.11"
 	}
 	m := proton.New(
 		proton.WithHostURL("https://mail-api.proton.me"),

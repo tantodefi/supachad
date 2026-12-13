@@ -83,10 +83,10 @@ Attempt 1 ran steps 1–10 on real chad (`ONBOARD_EXIT=0`, "Deployment verified"
   chad-state when missing.
 - **Step 10 is now `chad-ops gbrain-dims`** (vector(2048), no hnsw) after importing `brain/` from
   chad-state — see `operations/gbrain.md` (private ops repo). A fresh init creates vector(1536)+hnsw.
-- **A fresh container is also the fix for Proton**: OpenShell's binary-integrity cache pinned the old
-  `proton-tool` hash on 0.0.20, so the rebuilt binary (app version `web-mail@5.0.136.4`, CAPTCHA
-  handoff) only works in a sandbox that sees it first. Expect one CAPTCHA URL from
-  `proton-tool whoami` after the cutover; solve it, re-run once.
+- **Proton no longer depends on this cutover**: OpenShell pins a binary's hash on first use, so a rebuilt
+  `proton-tool-bin` is accepted after the pod's container restarts, if it is installed before anything
+  runs the old one. Done on 2026-12-13 with app version `web-mail@5.0.145.11`. A sandbox without
+  `/sandbox/.proton-session.json` still signs in by password and may get a CAPTCHA URL.
 
 Runbook for host-reboot recovery on 0.0.20 (until the cutover): `operations/chad-ops.md` (private ops repo).
 
