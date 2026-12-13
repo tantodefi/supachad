@@ -15,6 +15,44 @@ type ValidatePrOptions = {
   includePrePush?: boolean;
 };
 
+/**
+ * A fork's sync branch carries commits that upstream already published. Their
+ * messages cannot be changed here, so only the branch's own commits are linted.
+ * Returns undefined when nothing is inherited: lint the whole range as usual.
+ */
+function ownCommitsBesideUpstream(root: string, baseRef: string): string[] | undefined {
+  const upstream = "refs/remotes/upstream/v0";
+  const known = spawnSync("git", ["rev-parse", "--verify", "--quiet", `${upstream}^{commit}`], {
+    cwd: root,
+  });
+  if (known.error || known.status !== 0) return undefined;
+  const commits = (...exclude: string[]): string[] => {
+    const result = spawnSync("git", ["rev-list", "--reverse", "HEAD", "--not", ...exclude], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    if (result.error || result.status !== 0) throw new Error("Cannot list commits to lint");
+    return result.stdout.split("\n").filter(Boolean);
+  };
+  const own = commits(baseRef, upstream);
+  return own.length === commits(baseRef).length ? undefined : own;
+}
+
+function commitMessageChecks(root: string, baseRef: string, temporary: string): string[][] {
+  const own = ownCommitsBesideUpstream(root, baseRef);
+  if (own === undefined) return [["commitlint", "--from", baseRef, "--to", "HEAD"]];
+  return own.map((commit) => {
+    const message = spawnSync("git", ["show", "--no-patch", "--format=%B", commit], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    if (message.error || message.status !== 0) throw new Error(`Cannot read commit ${commit}`);
+    const file = path.join(temporary, `${commit}.txt`);
+    writeFileSync(file, message.stdout);
+    return ["commitlint", "--edit", file];
+  });
+}
+
 export function validatePr(
   root: string,
   execute: Execute,
@@ -43,7 +81,7 @@ export function validatePr(
     const prek = ["prek", "--config", config, "run", "--from-ref", baseRef, "--to-ref", "HEAD"];
     const checks = [
       [...prek, "--stage", "pre-commit"],
-      ["commitlint", "--from", baseRef, "--to", "HEAD"],
+      ...commitMessageChecks(root, baseRef, temporary),
     ];
     for (const args of checks) {
       const result = execute("npx", ["--no-install", ...args]);

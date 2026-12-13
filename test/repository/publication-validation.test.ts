@@ -246,6 +246,62 @@ sys.exit(checker.check_files(fix, [sys.argv[2]]))`,
     expect(execute.mock.calls.flatMap(([, args]) => args)).not.toContain("origin/main");
   });
 
+  describe("with an upstream remote", () => {
+    const base = () => fixtureGit(root, "rev-parse", "origin/main").trim();
+    const commitMessageCalls = (status = 0) => {
+      vi.stubEnv("GITHUB_BASE_REF", "main");
+      const messages: string[] = [];
+      const isCommitlint = (args: string[]) => args[1] === "commitlint";
+      const execute = vi.fn((_command: string, args: string[]) => {
+        // Read each message when it is checked: the temporary file is removed afterwards.
+        const files = args.filter((_, index) => isCommitlint(args) && args[index - 1] === "--edit");
+        messages.push(...files.map((file) => readFileSync(file, "utf8").trim()));
+        return isCommitlint(args) ? status : 0;
+      });
+      const result = validatePr(root, execute);
+      const ranges = execute.mock.calls
+        .map(([, args]) => args)
+        .filter((args) => isCommitlint(args) && args.includes("--from"))
+        .map((args) => args.slice(2));
+      return { result, messages, ranges, execute };
+    };
+    const mergeUpstream = () => {
+      const own = fixtureGit(root, "rev-parse", "HEAD").trim();
+      fixtureGit(root, "checkout", "--detach", base());
+      fixtureGit(root, "commit", "--allow-empty", "-m", "Published Upstream Subject.");
+      fixtureGit(root, "update-ref", "refs/remotes/upstream/v0", "HEAD");
+      fixtureGit(root, "checkout", "--detach", own);
+      fixtureGit(root, "merge", "--no-ff", "-m", "merge: upstream", "refs/remotes/upstream/v0");
+    };
+
+    it("lints every commit the branch adds but none that upstream published", () => {
+      mergeUpstream();
+      fixtureGit(root, "commit", "--allow-empty", "-m", "Own unconventional subject");
+      const { result, messages, ranges } = commitMessageCalls();
+      expect(result).toBe(0);
+      expect([...messages].sort()).toEqual([
+        "Own unconventional subject",
+        "merge: upstream",
+        "test: hook configuration",
+      ]);
+      expect(ranges).toEqual([]);
+    });
+
+    it("still fails when one of the branch's own messages is rejected", () => {
+      mergeUpstream();
+      const { result, execute } = commitMessageCalls(1);
+      expect(result).toBe(1);
+      expect(execute).toHaveBeenCalledTimes(2);
+    });
+
+    it("lints the whole range when the branch has no upstream commits", () => {
+      fixtureGit(root, "update-ref", "refs/remotes/upstream/v0", base());
+      const { messages, ranges } = commitMessageCalls();
+      expect(messages).toEqual([]);
+      expect(ranges).toEqual([["--from", "origin/main", "--to", "HEAD"]]);
+    });
+  });
+
   it("rejects an invalid base branch before executing checks", () => {
     vi.stubEnv("GITHUB_BASE_REF", "../HEAD");
     const execute = vi.fn(() => 0);
