@@ -52,6 +52,10 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# launchd starts us with a short PATH. chad-deploy needs md5 (/sbin) and
+# autorecover needs lsof (/usr/sbin); without them the 2026-11-27 recovery failed
+# all 74 pushes. ~/.local/bin holds the 0.0.36 openshell the pod gateway needs.
+export PATH="$HOME/.local/bin:$PATH:/usr/sbin:/sbin"
 SSH_HOST="${CHAD_SSH_HOST:-openshell-chad}"
 DOCKER_HOST="${CHAD_DOCKER_HOST:-openshell-cluster-nemoclaw}"
 K8S_NS="${CHAD_K8S_NS:-openshell}"
@@ -59,12 +63,14 @@ POD="${CHAD_POD:-chad}"
 SHIM_PORT="${CHAD_SHIM_PORT:-8901}"
 GW_PORT="${CHAD_GATEWAY_PORT:-18789}"
 HOST_CREDS="${CHAD_HOST_CREDS:-${HOME}/.nemoclaw/credentials.json}"
+SHIM_KEY_FILE="/sandbox/.openclaw-data/state/shim-api-key"
 ALLOWLIST_FILE="/sandbox/.openclaw-data/state/operator-allowlist"
 SENDERS_FILE="/sandbox/.openclaw-data/state/email-senders.json"
 AUTO_ACTIONS_FILE="/sandbox/.openclaw-data/auto-actions.json"
 INBOX="/sandbox/.openclaw-data/state/agent-inbox.jsonl"
 CRON_JOBS="/sandbox/.openclaw-data/cron/jobs.json"
 GUI="gui/$(id -u)"
+POD_CRONS=9 # crons in jobs.json that run in the pod; recovery is not complete below this
 
 # Container-model (OpenShell 0.0.116 docker driver) support. CHAD_SANDBOX_MODE=
 # container routes kx() (root ops) through `docker exec -u 0 <container>` and
@@ -651,10 +657,10 @@ cmd_gate_check() {
   step "gate-check (Chad-lite allowlist: deny non-operator, allow operator)"
   local op deny allow
   op="$(python3 -c "import json;v=json.load(open('$HOST_CREDS')).get('CHAD_OPERATOR_ALLOWLIST','');print((v[0] if isinstance(v,list) else v.split(',')[0]).strip())" 2>/dev/null || true)"
-  deny=$(sshp "curl -sS -m 20 http://127.0.0.1:$SHIM_PORT/v1/chat/completions -H 'Content-Type: application/json' -H 'X-OpenWebUI-User-Email: nobody@example.invalid' -d '{\"model\":\"chad\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'")
+  deny=$(sshp "curl -sS -m 20 http://127.0.0.1:$SHIM_PORT/v1/chat/completions -H 'Content-Type: application/json' -H \"Authorization: Bearer \$(cat '$SHIM_KEY_FILE' 2>/dev/null)\" -H 'X-OpenWebUI-User-Email: nobody@example.invalid' -d '{\"model\":\"chad\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'")
   echo "$deny" | grep -q "Chad Lite" && ok "non-operator DENIED (Chad Lite)" || bad "non-operator NOT denied — gate is fail-open!"
   if [ -n "$op" ]; then
-    allow=$(sshp "curl -sS -m 45 http://127.0.0.1:$SHIM_PORT/v1/chat/completions -H 'Content-Type: application/json' -H 'X-OpenWebUI-User-Email: $op' -d '{\"model\":\"chad\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'")
+    allow=$(sshp "curl -sS -m 45 http://127.0.0.1:$SHIM_PORT/v1/chat/completions -H 'Content-Type: application/json' -H \"Authorization: Bearer \$(cat '$SHIM_KEY_FILE' 2>/dev/null)\" -H 'X-OpenWebUI-User-Email: $op' -d '{\"model\":\"chad\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'")
     # Require a real completion: a dead shim (curl error) must not read as "allowed".
     if echo "$allow" | grep -q "Chad Lite"; then
       bad "operator $op wrongly DENIED"
@@ -745,11 +751,11 @@ cmd_doctor() {
   local n
   n=$(sshp "test -s '$ALLOWLIST_FILE' && wc -l < '$ALLOWLIST_FILE'")
   [[ "$n" =~ ^[0-9]+$ ]] && ok "allowlist gate armed ($n operators)" || bad "allowlist EMPTY — gate fail-open (run: chad-ops gate-sync)"
-  # crons registered (canonical durable set = 10 pod crons; 3 more are host timers)
+  # crons registered (canonical durable set = 9 pod crons; workspace-backup, spawn-poll, skill-watch are host timers)
   local crons
   crons=$(sshp "openclaw cron list 2>/dev/null | grep -cE 'cron [0-9*]'")
   [[ "$crons" =~ ^[0-9]+$ ]] || crons=0
-  [ "$crons" -ge 10 ] && ok "crons registered ($crons)" || warn "only ${crons:-0} crons registered (expect 10) — run: chad-ops cron-reload"
+  [ "$crons" -ge "$POD_CRONS" ] && ok "crons registered ($crons)" || warn "only ${crons:-0} crons registered (expect $POD_CRONS) — run: chad-ops cron-reload"
   # proton-tool wrapper (email-check cron + proton-calendar skill)
   if kx 'head -c2 /usr/local/bin/proton-tool' | grep -q '^#!'; then ok "proton-tool wrapper installed"; else bad "proton-tool is the raw binary — email/calendar broken (run: chad-ops proton-wrap)"; fi
   # The pre-2026-10-14 build hard-codes web-mail@5.0.36, which Proton rejects (422
@@ -960,7 +966,10 @@ cmd_autorecover() {
   case "$r" in
     *present*) return 0 ;;
     *missing*) ;;
-    *) return 0 ;; # still unreachable (cluster/gateway down): recover can't help yet
+    *) # still unreachable (cluster/gateway down): recover can't help yet
+      warn "autorecover: $(date -u +%FT%TZ) sandbox unreachable over ssh (openshell CLI: $("$OPENSHELL_LEGACY_BIN" --version 2>&1 | head -1), needs 0.0.36)"
+      return 0
+      ;;
   esac
   # Back off: a recover that leaves the marker unwritten must not bounce the
   # gateway/shim every 10 minutes.
@@ -981,7 +990,7 @@ try:
     d = json.load(sys.stdin); print(len(d.get("jobs", d) if isinstance(d, dict) else d))
 except Exception: print(0)' 2>/dev/null)
   pages=$(sshp 'gbrain stats 2>/dev/null' | awk '/^Pages:/{print $2}')
-  if [ "${crons:-0}" -ge 10 ] && [ "${pages:-0}" -gt 0 ]; then
+  if [ "${crons:-0}" -ge "$POD_CRONS" ] && [ "${pages:-0}" -gt 0 ]; then
     sshp "mkdir -p \$(dirname $RECOVERED_MARK) && date -u +%FT%TZ > $RECOVERED_MARK" >/dev/null
     ok "recovered marker written (crons=$crons pages=$pages)"
   else
@@ -1013,9 +1022,8 @@ cmd_recover() {
   [ "$SANDBOX_MODE" = container ] && { cmd_deploy || true; }
   cmd_restore_data
   cmd_restore_runtime # small config files restore-data skips when the brain survived
-  # A wiped pod re-inits gbrain at vector(1536)+hnsw; every embed then fails
-  # "expected 1536 dimensions, not 2048" until this runs (no-op on 2048).
-  cmd_gbrain_dims
+  # No gbrain-dims here: the current embedder (nemotron-3.5-embed-1b) uses 1536,
+  # and forcing vector(2048) would break it.
   cmd_deploy || true
   cmd_bonjour_off     # before gateway restart: stops the ~20s crash loop
   cmd_skills_register # before gateway restart: loads Chad's custom skills

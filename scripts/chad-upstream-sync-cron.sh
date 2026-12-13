@@ -24,6 +24,10 @@ if [ -z "$tok" ]; then
 fi
 export GH_TOKEN="$tok"
 
+# Since 2026-12-07 upstream's `main` is an installer-only orphan branch. Our line
+# continues on `v0` (`v1` is a rewrite with unrelated history).
+export UPSTREAM_REF="${UPSTREAM_REF:-upstream/v0}"
+
 # Run in a dedicated worktree, never in the working checkout: the sync script
 # refuses a dirty tree (it skipped 2026-10-19 because a session had edits open)
 # and `git checkout -b`s its sync branch, which would switch branches under
