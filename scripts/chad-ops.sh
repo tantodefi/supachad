@@ -350,36 +350,56 @@ cmd_mcp_register() {
   ok "webui MCP server registered (gateway restart loads its tools)"
 }
 
+# OpenClaw's memory-lancedb has no input_type setting, but nemotron-3.5-embed-*
+# rejects requests without one. "query" for stores and lookups alike, as newer
+# plugin versions do. Prints "patched" when the file is (or already was) good.
+# shellcheck disable=SC2016 # runs remotely
+MEMORY_PLUGIN_PATCH='
+F=${MEMORY_PLUGIN_FILE:-/usr/local/lib/node_modules/openclaw/dist/extensions/memory-lancedb/index.js}
+if ! grep -q "params.input_type" "$F"; then
+  sed -i.bak "s|^\([[:space:]]*\)ensureGlobalUndiciEnvProxyDispatcher();\$|\1if (this.model.includes(\"nemotron-3.5-embed\")) params.input_type = \"query\";&|" "$F"
+  rm -f "$F.bak"
+fi
+grep -q "params.input_type = \"query\"" "$F" && echo patched'
+
 cmd_memory_register() {
   step "memory-register (memory slot → memory-lancedb: auto-recall + autoCapture)"
   # memory-lancedb was silently off from before 2026-10-12 to 2026-10-19 (config
   # rewrites drop plugin entries, like mcp.servers.webui). It takes the exclusive
-  # memory slot from memory-core. Embedder = gbrain's NVIDIA key/model; plain
-  # nemotron-3-embed-1b accepts dimensions=2048, so the old Patch 5 is not needed.
-  local cur
-  cur=$(sshp 'python3 -c "import json;p=json.load(open(\"/sandbox/.openclaw/openclaw.json\")).get(\"plugins\",{});e=p.get(\"entries\",{}).get(\"memory-lancedb\",{});print(e.get(\"enabled\"),(p.get(\"slots\") or {}).get(\"memory\"),bool(e.get(\"config\",{}).get(\"autoCapture\")))"')
-  if [ "$cur" = "True memory-lancedb True" ]; then
+  # memory slot from memory-core. Off again from 2026-11-23: NVIDIA retired
+  # nemotron-3-embed-1b, and gbrain's config no longer holds the API key.
+  if [ "$SANDBOX_MODE" = container ]; then
+    warn "memory-lancedb skipped: not yet verified with nemotron-3.5 on the container's newer OpenClaw"
+    return 0
+  fi
+  local cur out
+  if [ "$(kx "$MEMORY_PLUGIN_PATCH")" != patched ]; then
+    bad "memory-lancedb left off: could not add input_type to the plugin"
+    return 0
+  fi
+  cur=$(sshp 'python3 -c "import json;p=json.load(open(\"/sandbox/.openclaw/openclaw.json\")).get(\"plugins\",{});e=p.get(\"entries\",{}).get(\"memory-lancedb\",{});c=e.get(\"config\",{});print(e.get(\"enabled\"),(p.get(\"slots\") or {}).get(\"memory\"),bool(c.get(\"autoCapture\")),c.get(\"embedding\",{}).get(\"model\"))"')
+  if [ "$cur" = "True memory-lancedb True nvidia/nemotron-3.5-embed-1b" ]; then
     ok "memory-lancedb already enabled"
     return 0
   fi
-  sshp 'python3 - <<"PY"
-import json, subprocess
-k = json.load(open("/sandbox/.gbrain/config.json"))["openai_api_key"]
-cfg = {"embedding": {"apiKey": k, "model": "nvidia/nemotron-3-embed-1b",
+  out=$(sshp 'python3 - <<"PY"
+import json, os, subprocess
+k = os.environ.get("NVIDIA_API_KEY") or json.load(open("/sandbox/.nemoclaw/credentials.json"))["NVIDIA_API_KEY"]
+cfg = {"embedding": {"apiKey": k, "model": "nvidia/nemotron-3.5-embed-1b",
        "baseUrl": "https://integrate.api.nvidia.com/v1", "dimensions": 2048},
        "dbPath": "/sandbox/.openclaw-data/memory/lancedb",
        "autoCapture": True, "autoRecall": True}
-subprocess.run(["openclaw", "config", "set", "plugins.entries.memory-lancedb.config",
-                json.dumps(cfg), "--strict-json"], capture_output=True)
-# Newer OpenClaw ships memory-lancedb as an external plugin. Enabling it uninstalled
-# makes the gateway install it at boot and then refuse to report ready ("plugin
-# migration inputs changed"), exiting the container once (chad-next, 2026-10-20).
-listed = subprocess.run(["openclaw", "plugins", "list"], capture_output=True, text=True).stdout
-if "memory-lancedb" not in listed:
-    subprocess.run(["openclaw", "plugins", "install", "@openclaw/memory-lancedb"], capture_output=True)
-subprocess.run(["openclaw", "plugins", "enable", "memory-lancedb"], capture_output=True)
-PY' >/dev/null
-  ok "memory-lancedb enabled (gateway restart loads it)"
+ok = all(subprocess.run(c, capture_output=True).returncode == 0 for c in (
+    ["openclaw", "config", "set", "plugins.entries.memory-lancedb.config", json.dumps(cfg), "--strict-json"],
+    ["openclaw", "plugins", "enable", "memory-lancedb"]))
+print("registered" if ok else "failed")
+PY')
+  # Judge by the result: this used to report success when the key lookup crashed.
+  if [ "$(printf '%s\n' "$out" | tail -1)" = registered ]; then
+    ok "memory-lancedb enabled (gateway restart loads it)"
+  else
+    bad "memory-lancedb registration failed — no long-term recall"
+  fi
 }
 
 cmd_restart_gateway() {
