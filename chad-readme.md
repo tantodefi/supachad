@@ -129,7 +129,7 @@ nemoclaw sandbox create --image ghcr.io/nvidia/nemoclaw/sandbox:latest
    bundled `gh` CLI.
 5. **Clone source** — shallow-clones the fork into `/sandbox/source` so
    Chad can self-grep ("how did I implement this?") without egress.
-6. **Register crons** — workspace-backup (6h), proton-inbox, memory-groom.
+6. **Register crons** — see §7 for the current list.
 
 After this, Chad is "alive" — his memory, credentials, skills, and cron
 jobs are all in place.
@@ -388,8 +388,8 @@ gbrain (`webui-ingest`) → dream consolidation (`dream`) → bounded
 storage (`prune`). Both CLI-originated and OpenWebUI-originated turns
 end up in the same brain.
 
-Host-side launchd inventory: `dev.nemoclaw.{nvidia-proxy,
-nvidia-liveness, chad-webui-ingest, chad-tunnel}.plist`. Sandbox-side
+Host-side launchd inventory: see the table in §7 (about two dozen
+`dev.nemoclaw.*` jobs; `launchctl list | grep nemoclaw` is the live answer). Sandbox-side
 cron inventory: `openclaw cron list`. Memory-plugin inventory: the
 gateway loads 9 plugins (`acpx, active-memory, browser, device-pair,
 memory-lancedb, memory-wiki, phone-control, talk-voice, tokenjuice`)
@@ -544,34 +544,48 @@ catch honest bugs, not attackers.
 
 ## 7. Cron integration (token-optimized)
 
-Chad runs **twelve** standing openclaw cron jobs plus **three host-side
-launchd watchdogs**, all registered by `chad-setup.sh` (crons) and one-shot
-plist loads (watchdogs). The schedules are **deliberately conservative**
+Chad runs **ten** standing openclaw cron jobs in the pod (the count
+`chad-ops doctor` expects), registered by `chad-setup.sh`, plus a set of
+**host-side launchd jobs** loaded as plists. Three former pod crons
+(`workspace-backup`, `spawn-poll`, `chad-skill-watch`) now run on the host,
+where they cost no model tokens. The schedules are **deliberately conservative**
 — every cron fire tokenizes instructions and spawns a model call, so the
 rule is: fewer, cheaper runs + a budget guard at the top of each one.
 
 | Job | Cadence | Budget guard | What it does |
 |---|---|---|---|
 | `email-check` | `0 2,6-23 * * *` (19×/day) | skip if `remaining_tokens < 30000` | Reads mail via `proton-tool`, follows `EMAIL-POLICY.md` rules in the workspace, logs to `memory/<today>.md` |
-| `workspace-backup` | every 6h | n/a (no model call) | `chad-backup-to-github` with the §12 diff-check |
 | `issue-triage` | daily 10:00 UTC | skip if `remaining_tokens < 3×N×70k` | `chad-issue-triage` — scores open issues, routes top 2 through a researcher (see §12) |
 | `gbrain-dream` | nightly 03:30 UTC | skip if `remaining_tokens < 50k` | `chad-gbrain-dream` — runs `gbrain dream` to consolidate links and surface orphans |
 | `self-improve` | weekly Sun 03:00 UTC | skip if `remaining_tokens < 2×budget` | `chad-self-improve --detach` (v2, 2026-06-10) — wrapper detaches, collects last week's signal deterministically, ONE single-turn LLM call drafts prose + machine-readable proposals into `feedback-proposals.md` (see §13) |
 | `chad-budget-audit` | weekly Mon 04:00 UTC | n/a (audits, no model call) | Compares last-50-runs telemetry against `task-profiles.json`, rolls up premium spend from `/tmp/chad-premium.jsonl`, appends recommendations to `memory/feedback-proposals.md` |
 | `chad-proposal-apply` | daily 04:30 UTC | n/a (applies safe-list) | Reads structured proposals from `feedback-proposals.md`, applies bounded `timeoutSeconds`/`maxOutputTokens` edits via `openclaw cron edit`, appends `## Applied` block. |
-| `chad-skill-watch` | daily 09:00 UTC | n/a (diff only) | Diffs `openclaw skills list --json` against `state/skills-snapshot.json`, surfaces added/removed/changed skills under `## Skill catalog diff` in today's memory. |
 | `memory-curator` | weekly Sat 04:00 UTC | inactivity-gated (≥7d since last + ≥1h idle) + budget guard | `chad-memory-curator` — Hermes-style consolidation pass over memory-lancedb captures + workspace MEMORY.md. **Draft-only**: writes proposals to `curator-runs/<utc>/proposals.json`. |
 | `spawn-gc` | weekly Mon 02:30 UTC | n/a (gh API only) | `chad-spawn-gc` — phase 1 reconciles orphaned ledger entries (queued/running >24h → failed/done); phase 2 prunes `chad-spawn/*` branches on chad-state (done=7d, failed=30d, in-flight kept; skips itself if gh is unauthenticated). |
 | `nightly-experiments` | nightly 02:00 UTC | skip if `remaining_tokens < 20000` (in-wrapper) | **(v2 2026-06-10)** `chad-experiment-cron` — deterministic observe → evaluate → design driver; experiment verdicts and new designs come from single-turn no-tools LLM calls, never a multi-turn cron loop. Per-operator concurrent budget + regression auto-retire. See `operations/chad-experiments.md` (private ops repo). |
 | `gbrain-prune` | weekly Sun 02:00 UTC | n/a (no model call) | `chad-gbrain-prune 0` — drops stale gbrain pages older than retention windows (cron passes `0` = DRY_RUN off; bare invocations still default to dry-run). |
 
-**Plus three host-side launchd watchdogs** (no agent overhead, run every 5 min via SSH):
+> `chad-setup.sh` still contains `register_cron_via_ssh` calls for
+> `spawn-poll` and `chad-skill-watch`. A full setup run would bring those two
+> back as pod crons alongside their host jobs, so remove them afterwards.
+
+**Host-side launchd jobs that replaced or supervise pod work** (no agent overhead):
 
 | Plist | Supervises | Why |
 |---|---|---|
 | `dev.nemoclaw.chad-gateway-watchdog` | `openclaw gateway run` on port 18789 | OOM recovery with 4 GB heap |
 | `dev.nemoclaw.chad-shim-watchdog` | `chad-shim.py` on port 8901 (the `chad` model bridge) | Restart on death (BrokenPipeError etc.) |
+| `dev.nemoclaw.chad-tunnel-watchdog` | The SSH tunnel (`dev.nemoclaw.chad-tunnel`), every minute | Restart when the forward stops answering |
+| `dev.nemoclaw.chad-autorecover` | Runs `chad-ops.sh` every 10 min | Self-heal after a pod restart. It can only act when `ssh openshell-chad` works |
+| `dev.nemoclaw.chad-backup` | Runs `chad-backup-cron.sh` every 6h | Replaced the `workspace-backup` pod cron on 2026-10-25, after the model refused most runs |
+| `dev.nemoclaw.chad-skill-watch` | Skill catalog diff, hourly check | Replaced the `chad-skill-watch` pod cron |
 | `dev.nemoclaw.chad-spawn-poll` | Runs `chad-spawn-poll` itself, instead of via an openclaw cron | Reclaimed ~12.7M tokens/day vs. the prior agent-turn cron. See `operations/chad-devflow.md` (private ops repo) § Host-side watchdogs. |
+
+Other host jobs: `chad-webui-ingest` (daily), `nvidia-liveness` and
+`chad-models-refresh` (daily model checks), `chad-experiments`,
+`chad-failreport`, `chad-logdigest`, `chad-mcphealth`, `chad-runs-ui`
+(Smithers), `chad-signup-watch`, `chad-inbox-prune`, `chad-log-rotate`,
+`moshi-hook-refresh`, `nvidia-proxy`, and `chad-upstream-sync` (weekly).
 
 **What changed from the prior schedule:**
 
@@ -603,9 +617,9 @@ consequences:
 1. **Cron prompts must be one-line wrapper invocations.** Originally this
    was forced by Kimi K2.5's multi-turn tool-call regression (550k input
    tokens / 691s on a single fire). Kimi K2.5 was deprecated 2026-04-29;
-   the default now is `nvidia/nemotron-3-super-120b-a12b`, which is
+   the default now is `nvidia/nemotron-3.5-super-vl-120b-a12b`, which is
    `reasoningSafe=true`. The wrapper-only invariant still stands because
-   nemotron-3-super on the embedded path is slow, and re-tokenizing a
+   nemotron-super on the embedded path is slow, and re-tokenizing a
    long instruction every cron tick is expensive regardless of model.
    Every cron message looks like: *"Run `<wrapper>`. Confirm it printed
    `<sentinel line>`, then exit. Do not …"*
@@ -669,7 +683,7 @@ tools off, no round-trip surface to fail on).
 
 ## 7.2 Premium escalation (Anthropic outsource)
 
-Chad's primary inference is `nvidia/nemotron-3-super-120b-a12b` via the
+Chad's primary inference is `nvidia/nemotron-3.5-super-vl-120b-a12b` via the
 NVIDIA Endpoints free tier (Kimi K2.5 was the previous default; deprecated
 2026-04-29 — see [docs/inference/providers.md](docs/inference/providers.md)
 for the migration note). For tasks where Nemotron's review or reasoning

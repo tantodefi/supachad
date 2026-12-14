@@ -497,10 +497,13 @@ if [ "$skip_gbrain" -eq 0 ]; then
       # init's CREATE INDEX hnsw on vector(2048) FAILS — the live brain runs
       # vector(2048) WITHOUT the hnsw index (seq-scan; fine at this scale). If a
       # ≤2000-dim NVIDIA embed model returns, prefer it to restore the index.
-      ssh "$REMOTE_HOST" 'HOME=/sandbox \
-        GBRAIN_EMBED_MODEL=nvidia/nemotron-3-embed-1b \
-        GBRAIN_EMBED_DIMENSIONS=2048 \
-        gbrain init 2>/dev/null || true'
+      # gbrain >= 0.60: native nvidia recipe (+ our nemotron-3.5 recipe patch,
+      # scripts/gbrain-patches/). nemotron-3.5-embed-1b accepts dimensions=1536,
+      # which is under the pgvector HNSW 2000-dim cap, so the index is restored.
+      # 0.60 init no longer clobbers config.json and is idempotent on a live brain.
+      ssh "$REMOTE_HOST" 'HOME=/sandbox gbrain init --pglite --non-interactive \
+        --embedding-model nvidia:nemotron-3.5-embed-1b --embedding-dimensions 1536 \
+        2>/dev/null || true'
       gbrain_status="$(ssh "$REMOTE_HOST" 'gbrain doctor 2>&1 | tail -3')"
       info "gbrain init done: ${gbrain_status}"
       # gbrain is intentionally NOT registered as an MCP server.
@@ -939,22 +942,8 @@ The command detaches and finishes in the background; do not wait beyond the stdo
     register_cron_via_ssh "self-improve" "0 3 * * 0" "" "$self_improve_message"
   fi
 
-  # Nightly experiments (deterministic driver): chad-experiment-cron does
-  # observe → evaluate (single-turn LLM verdict) → design (whitelisted
-  # OpenWebUI surfaces) without multi-turn agent loops. 02:00 UTC, before
-  # gbrain-dream so new surfaces land in the morning sync.
-  nightly_experiments_message='Run this command and wait for it to finish:
-  chad-experiment-cron --timeout 150
-
-Do NOT read any memory files. Do NOT search gbrain. Do NOT call any other tools.
-Report its one-line summary (observed/evaluated/designed) and exit.'
-
-  if echo "$existing_crons" | grep -q "nightly-experiments"; then
-    warn "nightly-experiments cron already registered — skipping"
-  else
-    info "Registering nightly-experiments cron (nightly 02:00 UTC)"
-    register_cron_via_ssh "nightly-experiments" "0 2 * * *" "" "$nightly_experiments_message"
-  fi
+  # nightly-experiments also runs on the host, from dev.nemoclaw.chad-experiments.
+  # Don't re-register it here.
 
   # Weekly gbrain retention sweep: deletes age-eligible dated pages
   # (memory/events >365d, chat >180d) and stale workspace digests (>30d).
@@ -995,20 +984,9 @@ Report its one-line summary (observed/evaluated/designed) and exit.'
     register_cron_via_ssh "memory-curator" "0 4 * * 6" "" "$memory_curator_message"
   fi
 
-  # Async gha sub-agent reconciliation: chad-spawn --async returns
-  # immediately, leaving "running" entries in the ledger. This poller
-  # fetches the spawn branch from chad-state, copies result.json back,
-  # transitions the ledger entry, runs chad-collect. Fast cadence so
-  # async spawns feel responsive. Skips fresh entries (--max-age 1) so
-  # the runner has time to start without the poller racing it.
-  spawn_poll_message='Run `chad-spawn-poll --max-age 1`. The wrapper checks ledger entries with status=running and substrate=gha, fetches results from chad-state, transitions ledger to done|failed, runs chad-collect on success. Append a one-line summary to todays memory only if reconciliations or timeouts happened.'
-
-  if echo "$existing_crons" | grep -q "spawn-poll"; then
-    warn "spawn-poll cron already registered — skipping"
-  else
-    info "Registering spawn-poll cron (every 5min)"
-    register_cron_via_ssh "spawn-poll" "*/5 * * * *" "" "$spawn_poll_message"
-  fi
+  # spawn-poll (async gha sub-agent reconciliation) runs on the host, from
+  # dev.nemoclaw.chad-spawn-poll. As a pod cron it cost ~12.7M tokens a day.
+  # Don't re-register it here.
 
   # Orphan reconcile + branch retention for chad-spawn/* in chad-state.
   # Phase 1 terminal-izes ledger entries stuck queued/running >24h (parent
@@ -1056,19 +1034,8 @@ Report its one-line summary (observed/evaluated/designed) and exit.'
     register_cron_via_ssh "chad-proposal-apply" "30 4 * * *" "" "$proposal_apply_message"
   fi
 
-  # Daily skill-watch: diffs `openclaw skills list --json` against a
-  # snapshot. New skills are surfaced under "## Skill catalog diff" in
-  # today's memory file so the signal-detector skill picks them up on
-  # the next reasoning cycle. Closes the gap where new gstack skills
-  # land silently and chad keeps using older patterns.
-  skill_watch_message='Run `chad-skill-watch`. The wrapper diffs the registered skill catalog against /sandbox/.openclaw-data/state/skills-snapshot.json and surfaces any added/removed/changed skills into todays memory. Confirm it printed `chad-skill-watch: +N -M ~K (total X skills)`, then exit.'
-
-  if echo "$existing_crons" | grep -q "chad-skill-watch"; then
-    warn "chad-skill-watch cron already registered — skipping"
-  else
-    info "Registering chad-skill-watch cron (daily 09:00 UTC)"
-    register_cron_via_ssh "chad-skill-watch" "0 9 * * *" "" "$skill_watch_message"
-  fi
+  # chad-skill-watch (daily skill catalog diff) also runs on the host, from
+  # dev.nemoclaw.chad-skill-watch. Don't re-register it here.
 
   # Idempotent migration: pre-existing crons (registered before --no-deliver
   # was the default) still carry `announce -> last`, which fail-closes against
@@ -1078,7 +1045,7 @@ Report its one-line summary (observed/evaluated/designed) and exit.'
     info "Patching existing crons to --no-deliver --best-effort-deliver"
     # shellcheck disable=SC2029
     ssh "$REMOTE_HOST" '
-      for name in email-check gbrain-dream issue-triage self-improve chad-budget-audit chad-proposal-apply chad-skill-watch; do
+      for name in email-check gbrain-dream issue-triage self-improve chad-budget-audit chad-proposal-apply; do
         id="$(openclaw cron list 2>/dev/null | awk -v n="$name" "\$2==n {print \$1}")"
         if [ -n "$id" ]; then
           openclaw cron edit "$id" --no-deliver --best-effort-deliver >/dev/null 2>&1 || true

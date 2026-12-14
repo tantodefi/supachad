@@ -1,0 +1,68 @@
+From f1c7900ba089641fdebb8d43e232017b8d8f5fd5 Mon Sep 17 00:00:00 2001
+From: tantodefi <noreply@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 00:07:10 -0600
+Subject: [PATCH] feat(nvidia): add nemotron-3.5-embed-1b/8b embedding models
+
+llama-nemotron-embed-1b-v2 and nemotron-3-embed-1b now return 410 Gone on
+integrate.api.nvidia.com. The Nemotron 3.5 embed family is the hosted
+successor; both accept the dimensions parameter (1b: 1024/1536/2048,
+8b: 1024/1536/2048/4096) and require input_type.
+---
+ src/core/ai/dims.ts           | 6 ++++++
+ src/core/ai/recipes/nvidia.ts | 6 ++++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/src/core/ai/dims.ts b/src/core/ai/dims.ts
+index 024422d1..10d3e465 100644
+--- a/src/core/ai/dims.ts
++++ b/src/core/ai/dims.ts
+@@ -123,10 +123,16 @@ const NVIDIA_EMBEDDING_DIMS: Record<string, number> = {
+   'nvidia/nemotron-3-embed-8b': 4096,
+   'nvidia/nv-embed-v1': 4096,
+   'nvidia/nv-embedcode-7b-v1': 4096,
++  // Nemotron 3.5 embed family (hosted 2026-11; successor to llama-nemotron-embed-1b-v2,
++  // which integrate.api.nvidia.com now answers 410 Gone). Both accept `dimensions`.
++  'nvidia/nemotron-3.5-embed-1b': 2048,
++  'nvidia/nemotron-3.5-embed-8b': 4096,
+ };
+
+ const NVIDIA_EMBEDDING_DIM_OPTIONS: Record<string, number[]> = {
+   'nvidia/llama-nemotron-embed-1b-v2': [1024, 1280, 1536, 2048],
++  'nvidia/nemotron-3.5-embed-1b': [1024, 1536, 2048],
++  'nvidia/nemotron-3.5-embed-8b': [1024, 1536, 2048, 4096],
+ };
+
+ export function isNvidiaEmbeddingModel(modelId: string): boolean {
+diff --git a/src/core/ai/recipes/nvidia.ts b/src/core/ai/recipes/nvidia.ts
+index 36c88f66..a050fcd6 100644
+--- a/src/core/ai/recipes/nvidia.ts
++++ b/src/core/ai/recipes/nvidia.ts
+@@ -27,6 +27,8 @@ export const nvidia: Recipe = {
+     'nvidia/nemotron-3-embed-8b',
+     'nvidia/nv-embed-v1',
+     'nvidia/nv-embedcode-7b-v1',
++    'nvidia/nemotron-3.5-embed-1b',
++    'nvidia/nemotron-3.5-embed-8b',
+   ],
+   base_url_default: 'https://integrate.api.nvidia.com/v1',
+   auth_env: {
+@@ -41,6 +43,8 @@ export const nvidia: Recipe = {
+     'nemotron-3-super-120b-a12b': 'nvidia/nemotron-3-super-120b-a12b',
+     'nv-embed-v1': 'nvidia/nv-embed-v1',
+     'nv-embedcode-7b-v1': 'nvidia/nv-embedcode-7b-v1',
++    'nemotron-3.5-embed-1b': 'nvidia/nemotron-3.5-embed-1b',
++    'nemotron-3.5-embed-8b': 'nvidia/nemotron-3.5-embed-8b',
+   },
+   // No resolveAuth override: NVIDIA is plain `Authorization: Bearer <key>`,
+   // which defaultResolveAuth derives from auth_env.required. IRON RULE
+@@ -65,6 +69,8 @@ export const nvidia: Recipe = {
+         'nvidia/nemotron-3-embed-8b',
+         'nvidia/nv-embed-v1',
+         'nvidia/nv-embedcode-7b-v1',
++        'nvidia/nemotron-3.5-embed-1b',
++        'nvidia/nemotron-3.5-embed-8b',
+       ],
+       // PR #5921 (@abudhi19): Nemotron-3-Embed-8B answers 4096 wide whatever `dimensions` asks; its card documents
+       // 2048/1024 as "keep the first coordinates, then L2-normalize", which the gateway applies (fitMatryoshkaPrefix).
+--
+2.51.0

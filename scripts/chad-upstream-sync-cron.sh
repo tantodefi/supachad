@@ -24,6 +24,12 @@ if [ -z "$tok" ]; then
 fi
 export GH_TOKEN="$tok"
 
+# Since 2026-12-07 upstream's `main` is an installer-only orphan branch. Our line
+# continues on `v0` (`v1` is a rewrite with unrelated history).
+export UPSTREAM_REF="${UPSTREAM_REF:-upstream/v0}"
+# The pre-push checks compare with origin/v0 unless told the base; the fork only has chad-dev.
+export GITHUB_BASE_REF="${GITHUB_BASE_REF:-chad-dev}"
+
 # Run in a dedicated worktree, never in the working checkout: the sync script
 # refuses a dirty tree (it skipped 2026-10-19 because a session had edits open)
 # and `git checkout -b`s its sync branch, which would switch branches under
@@ -35,6 +41,21 @@ if [ ! -e "$wt/.git" ]; then
   mkdir -p "$(dirname "$wt")"
   git -C "$repo" worktree add --quiet --detach "$wt" origin/chad-dev
 fi
+# Never discard work left in the worktree: on 2026-11-30 this reset wiped a
+# staged, hand-resolved merge. Snapshot any changes (and an in-progress merge's
+# second parent) to a rescue/ branch before resetting.
+if [ -n "$(git -C "$wt" status --porcelain --untracked-files=all -- . ':!node_modules')" ]; then
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  git -C "$wt" add -A -- . ':!node_modules'
+  tree="$(git -C "$wt" write-tree)"
+  parents=(-p HEAD)
+  mh="$(git -C "$wt" rev-parse -q --verify MERGE_HEAD || true)"
+  [ -n "$mh" ] && parents+=(-p "$mh")
+  snap="$(git -C "$wt" commit-tree "$tree" "${parents[@]}" -m "rescue: uncommitted upstream-sync worktree state before $ts reset")"
+  git -C "$wt" branch "rescue/upstream-sync-$ts" "$snap"
+  echo "[upstream-sync-cron] WARN: worktree was dirty; saved to rescue/upstream-sync-$ts ($snap)" >&2
+fi
+git -C "$wt" merge --abort 2>/dev/null || true
 git -C "$wt" checkout --quiet --detach --force origin/chad-dev
 git -C "$wt" clean -fdq -e node_modules
 # Let the gate (make check) use the main checkout's installed dependencies.

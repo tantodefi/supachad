@@ -69,10 +69,19 @@ try:
 except Exception as e:
     sys.stderr.write(f"jobs.json parse error: {e}\n")
     sys.exit(0)
+# Jobs moved off the in-pod LLM cron. Never re-register them, even when a
+# stale jobs.json (restored from chad-state after a /sandbox wipe) still lists
+# them as enabled: on 2026-11-03 the restart recovery re-added
+# workspace-backup, which then ran concurrently with the host launchd backup
+# (dev.nemoclaw.chad-backup) and exhausted the GitHub API quota.
+RETIRED = {"workspace-backup"}
 for j in data.get("jobs", []):
     if not j.get("enabled", True):
         continue
     name = j.get("name") or ""
+    if name in RETIRED:
+        sys.stderr.write(f"[cron-reload] retired: {name} (runs on the host now)\n")
+        continue
     sched = j.get("schedule", {}) or {}
     expr = sched.get("expr", "")
     payload = j.get("payload", {}) or {}

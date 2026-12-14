@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Runs the chad-specific test suites that the vitest projects don't reach:
-# billing credit-metering, the operator allowlist security gate, the premium
-# escalation client, and the vault-migration env-first conformance guard.
+# billing credit-metering, the operator allowlist security gate and identity
+# handling, the premium escalation client, the host-side OpenWebUI scripts
+# (model liveness, tiers, chat ingest), and the vault-migration env-first
+# conformance guard.
 # No pytest required (pydantic is the only dep, already in the OpenWebUI image);
 # each python file is standalone-runnable. Also works under pytest.
 set -uo pipefail
@@ -19,9 +21,15 @@ run() {
 
 run "billing credit-meter" python3 "$here/openwebui/functions/test_chad_rate_limit.py"
 run "operator allowlist gate" python3 "$here/openwebui/test_chad_shim_allowlist.py"
+run "shim identity" python3 "$here/openwebui/test_chad_shim_identity.py"
+run "model liveness" python3 "$here/openwebui/test_nvidia_liveness.py"
+run "model tiers" python3 "$here/openwebui/test_chad_tiers_apply.py"
+run "chat ingest" python3 "$here/openwebui/test_chad_webui_ingest.py"
 run "premium escalation client" python3 "$here/chad-cron-wrappers/test_chad_premium_client.py"
 run "env-first conformance guard" bash "$here/test_chad_cred_env_first.sh"
 run "gateway convergence respawn" bash "$here/test_gateway_convergence_respawn.sh"
+run "memory-lancedb register" bash "$here/test_chad_memory_register.sh"
+run "weekly retention sweep" bash "$here/test_chad_gbrain_prune.sh"
 
 echo "=================================="
 [ "$rc" -eq 0 ] && echo "ALL CHAD SUITES PASSED" || echo "SOME CHAD SUITES FAILED"
