@@ -30,6 +30,10 @@ type savedSession struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
 	SavedAt      int64  `json:"saved_at"`
+	// Salts for the account's keys. Proton only returns them shortly after a
+	// password login (403 Code=9101 later), so a resumed session needs the ones
+	// saved at login to decrypt or send anything. Useless without the password.
+	Salts proton.Salts `json:"salts,omitempty"`
 }
 
 func init() {
@@ -38,12 +42,13 @@ func init() {
 	}
 }
 
-func saveSession(auth proton.Auth) {
+func saveSession(auth proton.Auth, salts proton.Salts) {
 	s := savedSession{
 		UID:          auth.UID,
 		AccessToken:  auth.AccessToken,
 		RefreshToken: auth.RefreshToken,
 		SavedAt:      time.Now().Unix(),
+		Salts:        salts,
 	}
 	data, err := json.Marshal(s)
 	if err != nil {
@@ -148,7 +153,7 @@ func login(ctx context.Context) (*proton.Manager, *proton.Client) {
 	if sess, err := loadSession(); err == nil {
 		c, auth, err := m.NewClientWithRefresh(ctx, sess.UID, sess.RefreshToken)
 		if err == nil {
-			saveSession(auth)
+			saveSession(auth, sess.Salts)
 			return m, c
 		}
 		fmt.Fprintf(os.Stderr, "Session refresh failed, falling back to SRP login: %v\n", err)
@@ -196,8 +201,14 @@ func login(ctx context.Context) (*proton.Manager, *proton.Client) {
 		os.Exit(1)
 	}
 
-	// Cache the session for subsequent invocations.
-	saveSession(auth)
+	// Cache the session for subsequent invocations. Save it before asking for the
+	// salts, so a failure there doesn't cost another password login.
+	saveSession(auth, nil)
+	if salts, serr := c.GetSalts(ctx); serr == nil {
+		saveSession(auth, salts)
+	} else {
+		fmt.Fprintf(os.Stderr, "Warning: could not save key salts: %v\n", serr)
+	}
 
 	return m, c
 }
@@ -280,19 +291,47 @@ func cmdCalendars(ctx context.Context) {
 // Calendar endpoint rejects with "Invalid page size parameter" (code 2021).
 const calendarEventPageSize = 100
 
+// calendarEventTypes are the queries Proton's web app makes for one time range:
+// timed events inside it, timed events that started before it, and the same two
+// for all-day events. Asking without Type and Timezone kept returning full pages
+// until the tool timed out (2026-12-14).
+var calendarEventTypes = []string{"0", "1", "2", "3"}
+
+type fetchEventsFunc func(page int, filter url.Values) ([]proton.CalendarEvent, error)
+
 func getAllCalendarEvents(ctx context.Context, c *proton.Client, calendarID string, filter url.Values) ([]proton.CalendarEvent, error) {
+	return collectCalendarEvents(filter, func(page int, query url.Values) ([]proton.CalendarEvent, error) {
+		return c.GetCalendarEvents(ctx, calendarID, page, calendarEventPageSize, query)
+	})
+}
+
+// collectCalendarEvents returns each event once, and stops paging on a short page
+// or on one that brings nothing new.
+func collectCalendarEvents(filter url.Values, fetch fetchEventsFunc) ([]proton.CalendarEvent, error) {
 	var all []proton.CalendarEvent
-	page := 0
-	for {
-		events, err := c.GetCalendarEvents(ctx, calendarID, page, calendarEventPageSize, filter)
-		if err != nil {
-			return nil, err
+	seen := map[string]bool{}
+	for _, eventType := range calendarEventTypes {
+		query := url.Values{"Timezone": {"UTC"}, "Type": {eventType}}
+		for key, values := range filter {
+			query[key] = values
 		}
-		all = append(all, events...)
-		if len(events) < calendarEventPageSize {
-			break
+		for page := 0; ; page++ {
+			events, err := fetch(page, query)
+			if err != nil {
+				return nil, err
+			}
+			added := 0
+			for _, event := range events {
+				if !seen[event.ID] {
+					seen[event.ID] = true
+					all = append(all, event)
+					added++
+				}
+			}
+			if len(events) < calendarEventPageSize || added == 0 {
+				break
+			}
 		}
-		page++
 	}
 	return all, nil
 }
@@ -705,9 +744,14 @@ func unlockKeys(ctx context.Context, c *proton.Client, password []byte) (
 		fatal("get user", err)
 	}
 
-	salts, err := c.GetSalts(ctx)
-	if err != nil {
-		fatal("get salts", err)
+	var salts proton.Salts
+	if sess, serr := loadSession(); serr == nil {
+		salts = sess.Salts
+	}
+	if len(salts) == 0 {
+		if salts, err = c.GetSalts(ctx); err != nil {
+			fatal("get salts (run 'proton-tool logout', then sign in again)", err)
+		}
 	}
 
 	saltedKeyPass, err := salts.SaltForKey(password, user.Keys.Primary().ID)
