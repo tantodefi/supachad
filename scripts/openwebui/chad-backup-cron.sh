@@ -16,6 +16,22 @@ set -uo pipefail
 
 ts() { date -u +%FT%TZ; }
 echo "[$(ts)] backup start"
+# Brain pre-export outside Landlock (gbrain >= 0.60 export needs open("/"),
+# which the sandbox denies). kubectl exec + su sandbox keeps file ownership
+# right. Skips when the brain is unchanged since the last stamped backup;
+# chad-backup-to-github falls back to its own export if this fails.
+docker exec "${CHAD_DOCKER_HOST:-openshell-cluster-nemoclaw}" kubectl exec -n "${CHAD_K8S_NS:-openshell}" "${CHAD_POD:-chad}" -- \
+  su sandbox -s /bin/sh -c '
+d=/sandbox/.gbrain-export-backup; stamp=/sandbox/.openclaw-data/state/brain-export.stamp
+if [ -f "$stamp" ] && [ -z "$(find /sandbox/.gbrain -newer "$stamp" -type f \( -path "*/base/*" -o -name config.json \) -print -quit 2>/dev/null)" ]; then
+  echo "[pre-export] brain unchanged — skipped"; exit 0
+fi
+rm -rf "$d"
+if HOME=/sandbox timeout 900 gbrain export --dir "$d" >/dev/null 2>&1; then
+  touch "$d/.preexport-ok"; echo "[pre-export] $(find "$d" -name "*.md" | wc -l) pages"
+else
+  rm -rf "$d"; echo "[pre-export] FAILED — backup will try in-sandbox export"
+fi' </dev/null 2>&1 | grep -viE 'UNDICI|trace-warnings'
 ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 openshell-chad \
   '/usr/local/bin/chad-backup-to-github' >/tmp/chad-backup-host.$$ 2>&1
 rc=$?
