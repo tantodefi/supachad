@@ -350,17 +350,11 @@ cmd_mcp_register() {
   ok "webui MCP server registered (gateway restart loads its tools)"
 }
 
-# OpenClaw's memory-lancedb has no input_type setting, but nemotron-3.5-embed-*
-# rejects requests without one. "query" for stores and lookups alike, as newer
-# plugin versions do. Prints "patched" when the file is (or already was) good.
-# shellcheck disable=SC2016 # runs remotely
-MEMORY_PLUGIN_PATCH='
-F=${MEMORY_PLUGIN_FILE:-/usr/local/lib/node_modules/openclaw/dist/extensions/memory-lancedb/index.js}
-if ! grep -q "params.input_type" "$F"; then
-  sed -i.bak "s|^\([[:space:]]*\)ensureGlobalUndiciEnvProxyDispatcher();\$|\1if (this.model.includes(\"nemotron-3.5-embed\")) params.input_type = \"query\";&|" "$F"
-  rm -f "$F.bak"
-fi
-grep -q "params.input_type = \"query\"" "$F" && echo patched'
+# Adds the embedder's input_type and makes capture/recall see the person's own
+# words; see the script. Prints "patched" when the plugin is (or already was) good.
+memory_plugin_patch() {
+  kx "echo $(base64 <"$HERE/chad-memory/patch-plugin.py" | tr -d '\n') | base64 -d | python3 -"
+}
 
 cmd_memory_register() {
   step "memory-register (memory slot → memory-lancedb: auto-recall + autoCapture)"
@@ -373,8 +367,9 @@ cmd_memory_register() {
     return 0
   fi
   local cur out
-  if [ "$(kx "$MEMORY_PLUGIN_PATCH")" != patched ]; then
-    bad "memory-lancedb left off: could not add input_type to the plugin"
+  out=$(memory_plugin_patch | tail -1)
+  if [ "$out" != patched ]; then
+    bad "memory-lancedb left as is: ${out:-no answer from the sandbox}"
     return 0
   fi
   cur=$(sshp 'python3 -c "import json;p=json.load(open(\"/sandbox/.openclaw/openclaw.json\")).get(\"plugins\",{});e=p.get(\"entries\",{}).get(\"memory-lancedb\",{});c=e.get(\"config\",{});print(e.get(\"enabled\"),(p.get(\"slots\") or {}).get(\"memory\"),bool(c.get(\"autoCapture\")),c.get(\"embedding\",{}).get(\"model\"))"')
@@ -798,6 +793,10 @@ cmd_doctor() {
   local ml
   ml=$(sshp 'python3 -c "import json;p=json.load(open(\"/sandbox/.openclaw/openclaw.json\")).get(\"plugins\",{});print(\"y\" if (p.get(\"slots\") or {}).get(\"memory\")==\"memory-lancedb\" and p.get(\"entries\",{}).get(\"memory-lancedb\",{}).get(\"enabled\") else \"n\")"' 2>/dev/null)
   [ "$ml" = "y" ] && ok "memory-lancedb in memory slot (auto-recall)" || bad "memory-lancedb off — no long-term recall (run: chad-ops memory-register)"
+  if [ "$ml" = y ] && [ "$SANDBOX_MODE" != container ]; then
+    [ "$(kx "grep -c 'nemoclaw: operator-aware memory' /usr/local/lib/node_modules/openclaw/dist/extensions/memory-lancedb/index.js")" = 1 ] \
+      && ok "memory capture patch in place" || bad "memory capture patch missing — chats are not saved (run: chad-ops memory-register, then restart-gateway)"
+  fi
   # gbrain embed config (NVIDIA key, not clobbered)
   local ek
   ek=$(sshp "python3 -c \"import json;c=json.load(open('/sandbox/.gbrain/config.json'));k=json.load(open('/sandbox/.nemoclaw/credentials.json')).get('NVIDIA_API_KEY','');print('y' if k and 'nemotron-3.5-embed' in str(c.get('embedding_model','')) else 'n')\"" 2>/dev/null)
