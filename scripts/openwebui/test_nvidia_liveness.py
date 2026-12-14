@@ -11,12 +11,12 @@ import os
 import sqlite3
 import tempfile
 import unittest
+import unittest.mock
 import urllib.error
 from pathlib import Path
-from unittest import mock
 
 TMP = Path(tempfile.mkdtemp(prefix="liveness-test-"))
-with mock.patch.dict(os.environ, {
+with unittest.mock.patch.dict(os.environ, {
     "NEMOCLAW_CREDENTIALS": str(TMP / "creds.json"), "NVIDIA_LIVENESS_FILE": str(TMP / "liveness.json"),
     "NVIDIA_LIVENESS_LOG": str(TMP / "liveness.log"), "WEBUI_DB": str(TMP / "webui.db"),
 }):
@@ -46,7 +46,7 @@ class Ranking(unittest.TestCase):
 
 class Probe(unittest.TestCase):
     def verdict(self, effect):
-        with mock.patch.object(nl.urllib.request, "urlopen", side_effect=effect):
+        with unittest.mock.patch.object(nl.urllib.request, "urlopen", side_effect=effect):
             return nl.probe("a/m", "key")[0]
 
     def test_only_410_is_dead_at_once(self):
