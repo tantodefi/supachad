@@ -74,7 +74,7 @@ while IFS= read -r slug; do
   # Lexical compare works for ISO dates.
   if [[ "$date_part" < "$cut" ]]; then
     if [ "$DRY_RUN" = "0" ]; then
-      if gbrain delete "$slug" >/dev/null 2>&1; then
+      if gbrain delete "$slug" --force >/dev/null 2>&1; then
         deleted_gbrain=$((deleted_gbrain + 1))
         deleted_slugs+=("$slug")
       fi

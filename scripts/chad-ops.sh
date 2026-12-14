@@ -301,26 +301,18 @@ cmd_bonjour_off() {
 }
 
 cmd_gbrain_config() {
-  step "gbrain-config (rewrite /sandbox/.gbrain/config.json — NVIDIA NIM key/model)"
-  # gbrain init clobbers config to {engine,database_path} only, dropping the API
-  # key + embed model → embeds 401 'unused'. Rewrite from the pod creds (needs
-  # creds-sync first). Preserves the existing database_path.
+  step "gbrain-config (verify /sandbox/.gbrain embed model + NVIDIA key)"
+  # gbrain >= 0.60 keeps its own config.json (init no longer clobbers it) and
+  # reads NVIDIA_API_KEY from the env, which gbrain-wrapper.sh exports from
+  # /sandbox/.nemoclaw/credentials.json (needs creds-sync first). The embed
+  # model is fixed at init/migrate time: nvidia/nemotron-3.5-embed-1b @ 1536
+  # (llama-nemotron-embed-1b-v2 and nemotron-3-embed-1b both 410 since 2026-11).
+  # Changing the model is `gbrain migrate embeddings`, never a config edit.
   sshp 'python3 - <<PY
 import json,os
-key=json.load(open("/sandbox/.nemoclaw/credentials.json")).get("NVIDIA_API_KEY","") if os.path.exists("/sandbox/.nemoclaw/credentials.json") else ""
-p="/sandbox/.gbrain/config.json"
-try: cur=json.load(open(p))
-except Exception: cur={}
-cur.update({"engine":"pglite","database_path":cur.get("database_path","/sandbox/.gbrain/brain.pglite"),
-  "openai_api_key":key or "unused","openai_base_url":"https://integrate.api.nvidia.com/v1",
-  "embed_model":"nvidia/nemotron-3-embed-1b","embed_dimensions":"2048","embed_input_type":"passage"})
-# NOTE: llama-nemotron-embed-1b-v2 (1536d) hit EOL 2026-08-25 (410). nemotron-3-embed-1b
-# is the current successor but emits 2048d (no truncation), exceeding the pgvector HNSW
-# 2000-dim cap, so content_chunks.embedding is vector(2048) WITHOUT an hnsw index
-# (seq-scan; fine at this scale). A fresh gbrain init would fail the hnsw index on 2048;
-# the live brain was migrated in place (see MASTER-REVIEW gbrain section, private ops repo).
-json.dump(cur,open(p,"w"),indent=2); os.chmod(p,0o600)
-print("key_set:",bool(key and key!="unused"))
+c=json.load(open("/sandbox/.gbrain/config.json"))
+k=os.path.exists("/sandbox/.nemoclaw/credentials.json") and json.load(open("/sandbox/.nemoclaw/credentials.json")).get("NVIDIA_API_KEY","")
+print("embedding_model:",c.get("embedding_model"),"dims:",c.get("embedding_dimensions"),"key_set:",bool(k))
 PY'
 }
 
@@ -600,7 +592,7 @@ cmd_embed_backfill() {
     return 0
   fi
   warn "${miss} pages missing embeddings — backfilling in background"
-  sshp "nohup sh -c 'gbrain embed --stale > /tmp/gbrain-embed.log 2>&1' >/dev/null 2>&1 & echo started pid \$!"
+  sshp "nohup sh -c 'gbrain embed --stale --yes > /tmp/gbrain-embed.log 2>&1' >/dev/null 2>&1 & echo started pid \$!"
   dim "progress: ssh $SSH_HOST 'tail -f /tmp/gbrain-embed.log'"
 }
 
@@ -782,8 +774,8 @@ cmd_doctor() {
   [ "$ml" = "y" ] && ok "memory-lancedb in memory slot (auto-recall)" || bad "memory-lancedb off — no long-term recall (run: chad-ops memory-register)"
   # gbrain embed config (NVIDIA key, not clobbered)
   local ek
-  ek=$(sshp "python3 -c \"import json;c=json.load(open('/sandbox/.gbrain/config.json'));print('y' if c.get('openai_api_key') and c['openai_api_key']!='unused' and 'nvidia' in c.get('openai_base_url','') else 'n')\"")
-  [ "$ek" = "y" ] && ok "gbrain embed config OK (NVIDIA)" || bad "gbrain embed config clobbered → 401 (run: chad-ops gbrain-config)"
+  ek=$(sshp "python3 -c \"import json;c=json.load(open('/sandbox/.gbrain/config.json'));k=json.load(open('/sandbox/.nemoclaw/credentials.json')).get('NVIDIA_API_KEY','');print('y' if k and 'nemotron-3.5-embed' in str(c.get('embedding_model','')) else 'n')\"" 2>/dev/null)
+  [ "$ek" = "y" ] && ok "gbrain embed config OK (NVIDIA nemotron-3.5)" || bad "gbrain embed model/key wrong → embeds 410/401 (run: chad-ops gbrain-config)"
   # inbox noise today
   local errs
   errs=$(sshp "grep \$(date -u +%Y-%m-%d) '$INBOX' 2>/dev/null | grep -c '\"severity\":\"error\"'")
@@ -876,38 +868,63 @@ cmd_inference_timeout() {
 
 RUNTIME_CACHE="${CHAD_RUNTIME_CACHE:-$HOME/.nemoclaw/cache/runtime-bins}"
 
-cmd_runtime_bins() {
-  step "runtime-bins (gh, proton-tool-bin, bun, gbrain lib → container if missing)"
-  # The old pod image had these baked in; the 0.0.116 container image has none,
-  # and a container recreated by onboard starts without them (2026-10-19
-  # rehearsal: gh-auth + proton failed, gbrain would be gone). Static aarch64
-  # binaries snapshotted from the pod into $RUNTIME_CACHE (sha-verified).
-  if [ "$SANDBOX_MODE" != container ]; then
-    ok "pod image provides them"
-    return 0
+# Copy a host file into the sandbox at $2 (binary-safe; works in pod + container mode).
+put_into_sandbox() {
+  if [ "$SANDBOX_MODE" = container ]; then
+    docker cp "$1" "$SANDBOX_CONTAINER:$2"
+  else
+    docker exec -i "$DOCKER_HOST" kubectl exec -i -n "$K8S_NS" "$POD" -- sh -c "cat > '$2'" <"$1"
   fi
+}
+
+GBRAIN_RUNTIME_VERSION="0.60.767.0"
+
+cmd_runtime_bins() {
+  step "runtime-bins (gh, proton-tool-bin, bun, gbrain ${GBRAIN_RUNTIME_VERSION} lib + gbrain-bin)"
+  # The 0.0.116 container image has none of these, and a container recreated by
+  # onboard starts without them (2026-10-19 rehearsal). The pod image bakes
+  # gh/proton/bun but only gbrain 0.14 — and a recreated pod reverts
+  # /usr/local to the image — so the gbrain check below runs in BOTH modes.
+  # Static aarch64 binaries cached in $RUNTIME_CACHE (see scripts/gbrain-patches/README.md).
   local b n=0
-  for b in gh proton-tool-bin bun; do
-    if kx "test -x /usr/local/bin/$b && echo y" | grep -q y; then continue; fi
-    [ -x "$RUNTIME_CACHE/$b" ] || {
-      bad "$b missing in container and not cached in $RUNTIME_CACHE"
-      continue
-    }
-    # kx returns grep's status (1 on empty output), so don't chain on it.
-    docker cp "$RUNTIME_CACHE/$b" "$SANDBOX_CONTAINER:/usr/local/bin/$b" && {
-      kx "chmod 755 /usr/local/bin/$b" >/dev/null
-      n=$((n + 1))
-    }
-  done
-  if ! kx 'test -f /usr/local/lib/gbrain/package.json && echo y' | grep -q y; then
+  if [ "$SANDBOX_MODE" = container ]; then
+    for b in gh proton-tool-bin bun; do
+      if kx "test -x /usr/local/bin/$b && echo y" | grep -q y; then continue; fi
+      [ -x "$RUNTIME_CACHE/$b" ] || {
+        bad "$b missing in container and not cached in $RUNTIME_CACHE"
+        continue
+      }
+      # kx returns grep's status (1 on empty output), so don't chain on it.
+      put_into_sandbox "$RUNTIME_CACHE/$b" "/usr/local/bin/$b" && {
+        kx "chmod 755 /usr/local/bin/$b" >/dev/null
+        n=$((n + 1))
+      }
+    done
+  fi
+  # gbrain lib: must be exactly GBRAIN_RUNTIME_VERSION (a 0.14 lib can't read a 0.60 brain).
+  if ! kx "grep -q '\"version\": *\"$GBRAIN_RUNTIME_VERSION\"' /usr/local/lib/gbrain/node_modules/gbrain/package.json && echo y" | grep -q y; then
     if [ -f "$RUNTIME_CACHE/gbrain-lib.tgz" ]; then
-      docker cp "$RUNTIME_CACHE/gbrain-lib.tgz" "$SANDBOX_CONTAINER:/tmp/gbrain-lib.tgz" \
-        && {
-          kx 'mkdir -p /usr/local/lib && tar xzf /tmp/gbrain-lib.tgz -C /usr/local/lib && rm -f /tmp/gbrain-lib.tgz' >/dev/null
-          n=$((n + 1))
-        }
+      put_into_sandbox "$RUNTIME_CACHE/gbrain-lib.tgz" /tmp/gbrain-lib.tgz && {
+        kx 'mkdir -p /usr/local/lib && rm -rf /usr/local/lib/gbrain && tar xzf /tmp/gbrain-lib.tgz -C /usr/local/lib && rm -f /tmp/gbrain-lib.tgz' >/dev/null
+        n=$((n + 1))
+      }
     else
-      bad "gbrain lib missing and $RUNTIME_CACHE/gbrain-lib.tgz not cached"
+      bad "gbrain lib not $GBRAIN_RUNTIME_VERSION and $RUNTIME_CACHE/gbrain-lib.tgz not cached"
+    fi
+  fi
+  # gbrain-bin: bun >= 1.4.4 installed AS gbrain-bin, never over /usr/local/bin/bun
+  # (OpenShell pins each egress binary's sha256 on first use; replacing bun in
+  # place gets every bun-using preset denied: "Binary integrity violation").
+  # gbrain-wrapper.sh execs it with cli.ts.
+  if kx 'head -c 2 /usr/local/bin/gbrain-bin 2>/dev/null' | grep -q '^#!' \
+    || ! kx 'test -x /usr/local/bin/gbrain-bin && echo y' | grep -q y; then
+    if [ -x "$RUNTIME_CACHE/gbrain-bin" ]; then
+      put_into_sandbox "$RUNTIME_CACHE/gbrain-bin" /tmp/gbrain-bin && {
+        kx 'install -m 755 /tmp/gbrain-bin /usr/local/bin/gbrain-bin && rm -f /tmp/gbrain-bin' >/dev/null
+        n=$((n + 1))
+      }
+    else
+      bad "gbrain-bin (bun >= 1.4.4) not cached in $RUNTIME_CACHE"
     fi
   fi
   ok "runtime bins present ($n installed)"
@@ -982,14 +999,14 @@ cmd_recover() {
   #    source for binaries/config, so it must win — run it last of the two.
   #  - restart gateway/shim after deploy+chown so they pick up fresh binaries.
   cmd_creds_sync
-  cmd_runtime_bins # container: gh/proton/bun/gbrain absent from the 0.0.116 image
+  cmd_runtime_bins # gbrain 0.60 lib + gbrain-bin (both modes); gh/proton/bun (container)
   cmd_policy_sync  # egress presets before anything that needs GitHub/OpenWebUI
   cmd_inference_timeout
   cmd_gh_auth
   cmd_chown
   cmd_gbrain_fix
   cmd_proton_wrap
-  cmd_gbrain_config # NVIDIA embed key/model (clobbered by gbrain init on restart)
+  cmd_gbrain_config # report NVIDIA embed model + key presence (0.60 no longer clobbers)
   # Deploy once BEFORE restore too: restore runs chad-restore-from-github, which
   # a fresh container image does not have (rehearsal 2026-10-19: "not found").
   # The deploy after restore still wins over stale restored bin/.

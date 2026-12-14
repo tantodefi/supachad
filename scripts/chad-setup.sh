@@ -497,10 +497,13 @@ if [ "$skip_gbrain" -eq 0 ]; then
       # init's CREATE INDEX hnsw on vector(2048) FAILS — the live brain runs
       # vector(2048) WITHOUT the hnsw index (seq-scan; fine at this scale). If a
       # ≤2000-dim NVIDIA embed model returns, prefer it to restore the index.
-      ssh "$REMOTE_HOST" 'HOME=/sandbox \
-        GBRAIN_EMBED_MODEL=nvidia/nemotron-3-embed-1b \
-        GBRAIN_EMBED_DIMENSIONS=2048 \
-        gbrain init 2>/dev/null || true'
+      # gbrain >= 0.60: native nvidia recipe (+ our nemotron-3.5 recipe patch,
+      # scripts/gbrain-patches/). nemotron-3.5-embed-1b accepts dimensions=1536,
+      # which is under the pgvector HNSW 2000-dim cap, so the index is restored.
+      # 0.60 init no longer clobbers config.json and is idempotent on a live brain.
+      ssh "$REMOTE_HOST" 'HOME=/sandbox gbrain init --pglite --non-interactive \
+        --embedding-model nvidia:nemotron-3.5-embed-1b --embedding-dimensions 1536 \
+        2>/dev/null || true'
       gbrain_status="$(ssh "$REMOTE_HOST" 'gbrain doctor 2>&1 | tail -3')"
       info "gbrain init done: ${gbrain_status}"
       # gbrain is intentionally NOT registered as an MCP server.

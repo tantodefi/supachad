@@ -59,4 +59,28 @@ fi
 : "${OPENAI_API_KEY:=unused}"
 export OPENAI_API_KEY
 
-exec /usr/local/bin/gbrain-bin "$@"
+# gbrain >= 0.60 uses its native `nvidia:` embedding recipe, which reads
+# NVIDIA_API_KEY from the environment (it refuses an api key in config.json).
+# Source it from the pod creds (same place `chad-ops gbrain-config` reads),
+# falling back to the legacy openai_api_key exported above. The legacy
+# OPENAI_*/GBRAIN_EMBED_* exports are kept so a 0.14 runtime still works
+# until the cutover; 0.60 ignores them.
+if [ -z "${NVIDIA_API_KEY:-}" ]; then
+  NVIDIA_API_KEY=$(python3 -c 'import json;print(json.load(open("/sandbox/.nemoclaw/credentials.json")).get("NVIDIA_API_KEY",""))' 2>/dev/null)
+  [ -n "$NVIDIA_API_KEY" ] || [ "$OPENAI_API_KEY" = unused ] || NVIDIA_API_KEY=$OPENAI_API_KEY
+fi
+export NVIDIA_API_KEY
+
+# gbrain >= 0.60 needs bun >= 1.4.4, but /usr/local/bin/bun stays at the image's
+# version: OpenShell pins each egress binary's sha256 on first use (in the
+# supervisor's memory) and denies a changed hash at the same path ("Binary
+# integrity violation ... hash changed"), which would break every other preset
+# that allows bun. So the newer bun is installed AS /usr/local/bin/gbrain-bin
+# (already on the gbrain preset's binaries list) and runs cli.ts directly.
+# A 0.14-era gbrain-bin was a `exec bun cli.ts` shell stub; both forms accept
+# the script path below.
+GBRAIN_CLI=/usr/local/lib/gbrain/node_modules/gbrain/src/cli.ts
+if head -c 2 /usr/local/bin/gbrain-bin 2>/dev/null | grep -q '^#!'; then
+  exec /usr/local/bin/gbrain-bin "$@"
+fi
+exec /usr/local/bin/gbrain-bin "$GBRAIN_CLI" "$@"

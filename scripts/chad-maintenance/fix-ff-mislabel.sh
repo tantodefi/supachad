@@ -17,8 +17,8 @@ done
 ok=0; bad=0
 for i in $(seq -w 1 313); do
   n=$(printf "%04d" "$((10#$i))")
-  if gbrain delete "starting-strength-chunk-${n}-0313" >/dev/null 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); fi
+  if gbrain delete "starting-strength-chunk-${n}-0313" --force >/dev/null 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); fi
 done
 echo "deleted=$ok failed=$bad"
-nohup sh -c "HOME=/sandbox gbrain embed --stale > /tmp/gbrain-embed.log 2>&1" >/dev/null 2>&1 &
+nohup sh -c "HOME=/sandbox gbrain embed --stale --yes > /tmp/gbrain-embed.log 2>&1" >/dev/null 2>&1 &
 echo "embed started (log /tmp/gbrain-embed.log)"'

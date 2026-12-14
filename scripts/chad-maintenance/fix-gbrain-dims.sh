@@ -25,4 +25,4 @@ console.log("after:", await typ());
 await db.close();
 EOF
 ssh -n openshell-chad 'bun /tmp/gbrain-dim2048.mjs'
-ssh -n openshell-chad 'nohup sh -c "HOME=/sandbox gbrain embed --stale > /tmp/gbrain-embed.log 2>&1; echo EMBED_EXIT=\$? >> /tmp/gbrain-embed.log" >/dev/null 2>&1 & echo "embed backfill started (log: /tmp/gbrain-embed.log)"'
+ssh -n openshell-chad 'nohup sh -c "HOME=/sandbox gbrain embed --stale --yes > /tmp/gbrain-embed.log 2>&1; echo EMBED_EXIT=\$? >> /tmp/gbrain-embed.log" >/dev/null 2>&1 & echo "embed backfill started (log: /tmp/gbrain-embed.log)"'

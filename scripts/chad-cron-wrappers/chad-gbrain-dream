@@ -237,7 +237,7 @@ DISTILL_LOG="/tmp/chad-dream-distill-${TS_TAG}.log"
 EMBED_LOG="/tmp/chad-gbrain-embed-${TS_TAG}.log"
 LINK_LOG="/tmp/chad-gbrain-extract-links-${TS_TAG}.log"
 nohup bash -c "timeout 1800 chad-dream-distill >'$DISTILL_LOG' 2>&1; \
-  gbrain embed --stale >'$EMBED_LOG' 2>&1; \
+  gbrain embed --stale --yes >'$EMBED_LOG' 2>&1; \
   gbrain extract links --source db >'$LINK_LOG' 2>&1" </dev/null >/dev/null 2>&1 &
 disown 2>/dev/null || true
 {

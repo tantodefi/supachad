@@ -255,7 +255,7 @@ def prune_deleted(apply: bool) -> None:
         return
     result = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", SSH_HOST,
-         'n=0; while read -r s; do gbrain delete "chat/$s" >/dev/null 2>&1 && n=$((n+1)); done; echo "$n"'],
+         'n=0; while read -r s; do gbrain delete "chat/$s" --force >/dev/null 2>&1 && n=$((n+1)); done; echo "$n"'],
         input="\n".join(stale).encode() + b"\n", capture_output=True, timeout=3600,
     )
     log(f"prune: deleted {result.stdout.decode().strip() or 0} of {len(stale)} stale chat pages")
