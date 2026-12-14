@@ -12,11 +12,24 @@
 #   - otherwise → new-or-attach a per-directory session on the DEFAULT socket
 #     (the one Moshi's session picker scans), named claude-<dir>
 #
+# Login over SSH: a tmux server started from an SSH session (Termius/Moshi on
+# the phone) can't read the macOS login keychain, so Claude shows /login. If
+# ~/.claude-token (or $CLAUDE_TOKEN_FILE) exists — the output of
+# `claude setup-token`, chmod 600 — it is exported as CLAUDE_CODE_OAUTH_TOKEN.
+# Whitespace/newlines are stripped (a token copied from a wrapped terminal line
+# arrives split). The token is read inside the pane, never put on a command
+# line, so it doesn't show in `ps`.
+#
 # Usage: chad-claude [claude args...]
 
 set -euo pipefail
 
 if [ -n "${TMUX:-}" ]; then
+  tok_file="${CLAUDE_TOKEN_FILE:-$HOME/.claude-token}"
+  if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -r "$tok_file" ]; then
+    CLAUDE_CODE_OAUTH_TOKEN="$(tr -d ' \t\r\n' <"$tok_file")"
+    [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && export CLAUDE_CODE_OAUTH_TOKEN || unset CLAUDE_CODE_OAUTH_TOKEN
+  fi
   exec claude "$@"
 fi
 
@@ -24,4 +37,5 @@ name="claude-$(basename "$PWD" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-*$//')"
 if tmux has-session -t "=$name" 2>/dev/null; then
   exec tmux attach-session -t "=$name"
 fi
-exec tmux new-session -s "$name" -c "$PWD" claude "$@"
+# The pane re-runs this script (TMUX is set there), which loads the token.
+exec tmux new-session -s "$name" -c "$PWD" "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" "$@"
