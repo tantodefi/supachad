@@ -58,11 +58,12 @@ MEMORY = [
         "\t\t\t\t\treturn !asked.operator || !owner || owner === asked.operator;\n"
         "\t\t\t\t}).slice(0, 3);",
     ),
+    # The triggers also match questions ("what is my ..."), which are not facts.
     (
         "const toCapture = texts.filter((text) => text && "
         "shouldCapture(text, { maxChars: currentCfg.captureMaxChars }));",
         "const toCapture = texts.map(unwrapMessage).filter(({ text }) => text && "
-        '!text.startsWith("[cron:") && shouldCapture(text, { maxChars: currentCfg.captureMaxChars }));',
+        '!text.startsWith("[cron:") && !/^[^.!\\n]*\\?/.test(text) && shouldCapture(text, { maxChars: currentCfg.captureMaxChars }));',
     ),
     # event.messages is the whole chat: the first three would hide all later ones.
     ("for (const text of toCapture.slice(0, 3)) {", "for (const { text, operator } of toCapture.slice(-3)) {"),

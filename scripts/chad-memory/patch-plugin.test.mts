@@ -171,6 +171,13 @@ test("recall leaves out another operator's memories", async () => {
   assert.doesNotMatch(seen, /operator ann/);
 });
 
+test("questions are not memories", async () => {
+  const p = await load();
+  assert.deepEqual(await p.end("What is my plant called? One line.", "My plant is Fern. Got it?"), [
+    "My plant is Fern. Got it?",
+  ]);
+});
+
 test("cron prompts and long pastes are not memories", async () => {
   const p = await load();
   assert.deepEqual(
