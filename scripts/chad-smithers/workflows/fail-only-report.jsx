@@ -16,27 +16,30 @@ import { createSmithers } from "smithers-orchestrator";
 import { z } from "zod";
 import { execSync } from "node:child_process";
 import { pickAgent, pickFallback, taskOpts } from "../agents.js";
+import { brainNotable, inboxNotable, plainSummary } from "../lib/health-checks.ts";
 
 const DB = process.env.CHAD_FAILREPORT_DB || "./fail-only.db";
 const POD = process.env.CHAD_POD_SSH || "openshell-chad";
 
-// Health commands: nonzero exit OR a matching red-pattern = notable.
+// Health commands: nonzero exit OR `notable(output)` = worth a model call.
 const CHECKS = [
   {
-    name: "gbrain-coverage",
-    cmd: `ssh -n -o ConnectTimeout=15 ${POD} 'gbrain get-health 2>&1 | head -c 300'`,
-    red: /0%|error|unhealthy/i,
+    name: "gbrain-health",
+    cmd: `ssh -n -o ConnectTimeout=15 ${POD} '{ gbrain health; gbrain stats; } 2>&1 | grep -E "^(Health score|Embed coverage|Missing embeddings|Pages|Error)" | head -c 400'`,
+    notable: brainNotable,
   },
   {
-    name: "cron-errors-today",
-    cmd: `ssh -n -o ConnectTimeout=15 ${POD} 'grep -ric error /sandbox/.openclaw/workspace/memory/events-$(date -u +%Y-%m-%d).jsonl 2>/dev/null || echo 0'`,
-    red: /^[1-9]/,
+    name: "inbox-errors-today",
+    cmd: `ssh -n -o ConnectTimeout=15 ${POD} 'f=/sandbox/.openclaw-data/state/agent-inbox.jsonl; test -r $f && grep "$(date -u +%Y-%m-%d)" $f | grep -c "\\"severity\\":\\"error\\"" || test -r $f'`,
+    notable: inboxNotable,
   },
 ];
 
 const schemas = {
   runs: z.object({ results: z.string(), notableCount: z.number() }), // results = JSON array
   report: z.object({ reported: z.boolean(), summary: z.string() }),
+  // What the run concluded; fromModel is false when the model gave no usable answer.
+  result: z.object({ fromModel: z.boolean(), summary: z.string() }),
 };
 
 const api = createSmithers(schemas, { dbPath: DB });
@@ -47,12 +50,12 @@ function runChecks() {
     let exitCode = 0,
       out = "";
     try {
-      out = execSync(c.cmd, { encoding: "utf8" }).trim();
+      out = execSync(c.cmd, { encoding: "utf8", timeout: 90_000 }).trim();
     } catch (e) {
       exitCode = e.status ?? 1;
       out = String(e.stdout || e.message || "").trim();
     }
-    const notable = exitCode !== 0 || (c.red && c.red.test(out));
+    const notable = exitCode !== 0 || c.notable(out);
     return { name: c.name, exitCode, out: out.slice(0, 400), notable };
   });
 }
@@ -81,13 +84,21 @@ export const workflow = smithers((ctx) => {
           output={outputs.report}
           agent={pickAgent("summarize")}
           fallbackAgent={pickFallback("summarize")}
-          {...taskOpts("summarize")}
+          {...taskOpts("summarize", { continueOnFail: true })}
         >
           {[
             "Chad health check found notable results. Give a one-paragraph root-cause summary and the single next command to run.",
             `Notable results (JSON): ${JSON.stringify(notable)}`,
             "Return JSON { reported: true, summary: string }.",
           ].join("\n\n")}
+        </Task>
+
+        {/* A bad model answer must not fail the report: record the raw results. */}
+        <Task id="result" skipIf={notable.length === 0} output={outputs.result}>
+          {() => {
+            const summary = (ctx.outputs.report ?? [])[0]?.summary?.trim();
+            return { fromModel: Boolean(summary), summary: summary || plainSummary(notable) };
+          }}
         </Task>
       </Sequence>
     </Workflow>

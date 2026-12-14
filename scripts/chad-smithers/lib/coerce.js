@@ -70,6 +70,45 @@ function firstBalanced(s) {
   return undefined;
 }
 
+// lastAnswerObject(text) → the last complete JSON object in the text that is not
+// just the requested JSON Schema repeated back, or undefined. Super 120B sometimes
+// prints the schema, then the answer, as two objects in a row.
+export function lastAnswerObject(text) {
+  const s = String(text ?? "");
+  let last;
+  for (let i = s.indexOf("{"); i >= 0; i = s.indexOf("{", i)) {
+    const span = firstBalanced(s.slice(i));
+    const v = span && tryParse(span);
+    if (v === undefined) {
+      i += 1;
+      continue;
+    }
+    const isSchema = "$schema" in v || (v.type === "object" && typeof v.properties === "object");
+    if (!isSchema) last = v;
+    i += span.length;
+  }
+  return last;
+}
+
+/**
+ * tolerantAgent(agent) — the same agent, but `output` is never text that is not
+ * JSON. The AI SDK sets `output` to the plain reply, and Smithers parses that
+ * as-is: anything around the JSON failed the task before its own extraction and
+ * correction prompts could run. Hand it the answer, or nothing so those do run.
+ */
+export function tolerantAgent(agent) {
+  const generate = async (opts) => {
+    const result = await agent.generate(opts);
+    const text = result?.text;
+    // Smithers reads `_output` (the SDK's own field) before `output`.
+    const unparsed = typeof text === "string" && (result._output ?? text) === text;
+    if (!unparsed || tryParse(text) !== undefined) return result;
+    const value = lastAnswerObject(text);
+    return Object.create(result, { _output: { value }, output: { value } });
+  };
+  return Object.create(agent, { generate: { value: generate } });
+}
+
 /**
  * coerceJson(text, schema?) — extract JSON and optionally validate against a zod
  * schema. Returns the validated value, or null if it can't be parsed/validated.
