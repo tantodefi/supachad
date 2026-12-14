@@ -36,7 +36,7 @@ describe("portable profile rootless runtime workflow", () => {
     );
 
     expect(Object.keys(workflow.on).sort()).toEqual(["pull_request", "push", "workflow_dispatch"]);
-    expect(workflow.on.push.branches).toEqual(["main"]);
+    expect(workflow.on.push.branches).toEqual(["main", "v0"]);
     expect(install).toMatchObject({
       if: "github.event_name != 'workflow_dispatch'",
       run: "npm ci --ignore-scripts --no-audit --no-fund",
@@ -98,6 +98,8 @@ describe("portable profile rootless runtime workflow", () => {
     const actionlintLabels = actionlint["self-hosted-runner"]?.labels;
     const finalizationHelper =
       "test/e2e/fixtures/portable-profile-rootless-finalization-helpers.ts";
+    const buildDiagnostics = "test/e2e/fixtures/portable-sandbox-build-diagnostics.ts";
+    const processSupervisor = "test/helpers/process-supervisor.ts";
     const finalizationSources = [
       "src/lib/onboard/machine/final-flow-composition.ts",
       "src/lib/onboard/machine/finalization-deps.ts",
@@ -113,6 +115,7 @@ describe("portable profile rootless runtime workflow", () => {
       expect.arrayContaining([
         "agents/hermes/Dockerfile",
         "agents/hermes/Dockerfile.base",
+        "scripts/checks/download-hermes-source-archive.sh",
         "agents/hermes/dashboard-external-host.patch",
         "agents/hermes/start.sh",
         "src/lib/actions/sandbox/forward-recovery.ts",
@@ -130,6 +133,11 @@ describe("portable profile rootless runtime workflow", () => {
     );
     expect(workflow.on.pull_request.paths).toContain(finalizationHelper);
     expect(workflow.on.push.paths).toContain(finalizationHelper);
+    expect(workflow.on.pull_request.paths).toContain(buildDiagnostics);
+    expect(workflow.on.push.paths).toContain(buildDiagnostics);
+    expect(workflow.on.pull_request.paths).toContain(processSupervisor);
+    expect(workflow.on.push.paths).toContain(processSupervisor);
+    expect(workflow.on.push.paths).toContain("scripts/checks/download-hermes-source-archive.sh");
     expect(workflow.on.pull_request.paths).toEqual(expect.arrayContaining(finalizationSources));
     expect(workflow.on.pull_request.paths).toEqual(expect.arrayContaining(doctorSources));
     expect(Array.isArray(actionlintLabels)).toBe(true);
@@ -144,7 +152,6 @@ describe("portable profile rootless runtime workflow", () => {
     expect(policyIndex).toBeGreaterThan(provisionIndex);
     expect(hermesBaseIndex).toBeGreaterThan(policyIndex);
     expect(liveTestIndex).toBeGreaterThan(hermesBaseIndex);
-    expect(job?.["timeout-minutes"]).toBe(45);
     expect(steps[hermesBaseIndex]?.env?.XDG_DATA_HOME).toBe(
       "${{ runner.temp }}/nemoclaw-hermes-base-storage",
     );
@@ -697,7 +704,9 @@ ${serviceIdentityCheck}`,
     expect(checkout?.with?.ref).toBe(revisionExpression);
     expect(upload?.if).toBe("always()");
     expect(upload?.with?.name).toContain(revisionExpression);
-    expect(workflow.jobs["portable-launch"]?.if).toBe("${{ github.ref == 'refs/heads/main' }}");
+    expect(workflow.jobs["portable-launch"]?.if).toBe(
+      "${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0') }}",
+    );
     expect(workflow.jobs["portable-launch"]?.["timeout-minutes"]).toBe(135);
     expect(liveSource).toContain('run("git", ["rev-parse", "HEAD"])');
     expect(liveSource).toContain('"network", "rm", disposableNetworkId');

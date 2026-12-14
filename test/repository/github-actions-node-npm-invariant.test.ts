@@ -18,10 +18,20 @@ const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 const GITHUB_ROOT = path.join(REPO_ROOT, ".github");
 const SETUP_NODE = "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020";
 const IMMUTABLE_REVIEWED_NPM_ACTION =
-  "NVIDIA/NemoClaw/.github/actions/setup-reviewed-npm@98669f24d35f18e49b6b2769cd68709509ea24f2";
-const IMMUTABLE_PREPARE_E2E_ACTION =
-  "NVIDIA/NemoClaw/.github/actions/prepare-e2e@afffe9cdedd168bfd7116c53846ddffe32eadd4c";
+  "NVIDIA/NemoClaw/.github/actions/setup-reviewed-npm@eb615c2bfe9c30959cd809702ee383398ce728bd";
+const IMMUTABLE_PREPARE_E2E_ACTIONS = new Set([
+  "NVIDIA/NemoClaw/.github/actions/prepare-e2e@d41895b8b38bfc4da6edd0fb8bbb79e4a0f7493c",
+]);
 const LOCAL_REVIEWED_NPM_ACTION = /^\.\/(?:[^/\s]+\/)*\.github\/actions\/setup-reviewed-npm$/u;
+const REVIEWED_NPM_MIGRATION_FILES = [
+  "scripts/patch-bundled-npm-tar.mts",
+  "scripts/lib/bundled-npm-package.mts",
+  "scripts/lib/patch-npm-archive-ingress.mts",
+  "scripts/lib/managed-archive.mts",
+  "scripts/lib/managed-tar8.mts",
+  "scripts/lib/npm-tar8-migration.mts",
+  "scripts/lib/validate-managed-archive.py",
+];
 
 type Step = {
   if?: string;
@@ -100,7 +110,7 @@ function installsReviewedNpm(step: Step): boolean {
   return Boolean(
     step.uses === IMMUTABLE_REVIEWED_NPM_ACTION ||
     isLocalReviewedNpmAction(step.uses) ||
-    step.uses === IMMUTABLE_PREPARE_E2E_ACTION ||
+    IMMUTABLE_PREPARE_E2E_ACTIONS.has(step.uses ?? "") ||
     step.run?.includes("Install-WslNode") ||
     step.run?.includes("setup-reviewed-npm/verify-and-install-npm.sh"),
   );
@@ -157,12 +167,14 @@ describe("controlled setup-node environments", () => {
     "if npm ci; then echo ready; fi",
   ])("detects prefixed npm execution: %s", (run) => expect(runsNpm({ run })).toBe(true));
 
-  it("rejects a similarly named unapproved npm setup action", () => {
-    expect(
-      installsReviewedNpm({
-        uses: "NVIDIA/NemoClaw/.github/actions/setup-reviewed-npm-fake@98669f24d35f18e49b6b2769cd68709509ea24f2",
-      }),
-    ).toBe(false);
+  it.each([
+    "NVIDIA/NemoClaw/.github/actions/setup-reviewed-npm-fake@eb615c2bfe9c30959cd809702ee383398ce728bd",
+    "NVIDIA/NemoClaw/.github/actions/prepare-e2e-fake@d41895b8b38bfc4da6edd0fb8bbb79e4a0f7493c",
+    "NVIDIA/NemoClaw/.github/actions/prepare-e2e@7fcbf13ecd7bc0ea835a949417cf9eb68067adf9",
+    "NVIDIA/NemoClaw/.github/actions/prepare-e2e@main",
+    "NVIDIA/NemoClaw/.github/actions/prepare-e2e@0000000000000000000000000000000000000000",
+  ])("rejects an unreviewed npm setup action: %s", (uses) => {
+    expect(installsReviewedNpm({ uses })).toBe(false);
   });
 
   // source-shape-contract: security -- Changes to the reviewed npm bootstrap must select both PR image validation and the post-merge base-image publication path.
@@ -198,7 +210,7 @@ describe("controlled setup-node environments", () => {
       String(step.with?.["node-version"]),
     ]);
 
-    expect(identity).toMatchObject({ nodeVersion: "24.18.1", npmVersion: "12.0.2" });
+    expect(identity).toMatchObject({ nodeVersion: "24.22.1", npmVersion: "12.0.2" });
     expect(npmSetupNodeSteps.length).toBeGreaterThan(0);
     expect(
       setupIdentities.every(
@@ -267,7 +279,8 @@ describe("controlled setup-node environments", () => {
           (sparsePaths.includes(".github/actions/setup-reviewed-npm") &&
             sparsePaths.includes("ci/reviewed-npm-audit.json") &&
             sparsePaths.includes("scripts/lib/npm-diagnostics.sh") &&
-            sparsePaths.includes("scripts/lib/reviewed-npm-audit.mts"));
+            sparsePaths.includes("scripts/lib/reviewed-npm-audit.mts") &&
+            REVIEWED_NPM_MIGRATION_FILES.every((file) => sparsePaths.includes(file)));
         return {
           label: `${path.relative(REPO_ROOT, file)}:${label}:${step.uses}`,
           valid: match !== null && checkout !== undefined && completeSparseCheckout,
@@ -284,6 +297,7 @@ describe("controlled setup-node environments", () => {
       ".github/actions/setup-reviewed-npm",
       "ci/reviewed-npm-audit.json",
       "scripts/lib/npm-diagnostics.sh",
+      ...REVIEWED_NPM_MIGRATION_FILES,
     ];
 
     const invalidCheckouts = workflowGroups
@@ -398,7 +412,7 @@ describe("controlled setup-node environments", () => {
           .filter(
             (reference) =>
               reference !== IMMUTABLE_REVIEWED_NPM_ACTION &&
-              reference !== IMMUTABLE_PREPARE_E2E_ACTION,
+              !IMMUTABLE_PREPARE_E2E_ACTIONS.has(reference),
           )
           .map((reference) => `${path.relative(REPO_ROOT, file)}:${reference}`),
       );

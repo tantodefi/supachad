@@ -59,6 +59,9 @@ host, Docker, GitHub authentication, contributor identity, and commit-signing pr
 changing them. Follow its remediation and rerun the doctor until it
 passes.
 
+`hadolint` is optional for contributor setup. The doctor warns when it is missing. Dockerfile lint
+checks require `hadolint` on your `PATH`. Install it before running those checks.
+
 Setup installs the required OpenShell SDK from the archive shipped with this checkout and verifies its lockfile checksum.
 SDK installation does not require GitHub credentials. The doctor also checks that the installed SDK can load.
 See the [SDK archive guidance](scripts/vendor/openshell-sdk/README.md) for direct dependency installation and SDK updates.
@@ -115,8 +118,9 @@ Normal Git hooks validate committed changes. If hooks are missing, stale, or wer
 before pushing. The installed pre-push hook runs publication validation; a separate
 `npm run validate:pr` is not a substitute. Changed validators must run inside the actual hook's
 verified isolation boundary, with Git transport authentication outside it.
-Publication validation compares committed changes with the refreshed `origin/main` and requires a
-clean worktree. It checks formatting without applying fixes. Complete formatting and generated-file
+Publication validation compares committed changes with refreshed `origin/v0` by default and requires a
+clean worktree. A nonempty `GITHUB_BASE_REF` selects `origin/<base>` instead; refresh that same branch
+before validation. It checks formatting without applying fixes. Complete formatting and generated-file
 updates before the final commit.
 When adding or renaming a hook, classify its read-only behavior in
 `scripts/checks/read-only-config.mts`; publication validation rejects unclassified hooks.
@@ -183,6 +187,10 @@ The [pull request template](.github/PULL_REQUEST_TEMPLATE.md) is the source of t
 content and conditional evidence. The [contributor PR skill](.agents/skills/nemoclaw-contributor-create-pr/SKILL.md)
 owns the automated publication and review-follow-up workflow. The root
 [PR requirements](AGENTS.md#pr-requirements) own repository-specific exceptions.
+
+Every PR includes a collapsed opening [authoring-session report](.agents/skills/nemoclaw-contributor-create-pr/SKILL.md#session-report) comment, including existing and automated PRs.
+Post the report when opening a PR, or on the next update to an existing PR.
+The PR author or a repository maintainer may post the report, including when taking over an existing or automated PR. CI verifies maintainer eligibility through repository `maintain` or `admin` permission. Use unavailable fields when historical evidence is missing; preserve existing evidence and cutoffs. After posting, rerun a failed metadata job for the current PR revision. Comment events alone do not refresh this check.
 
 After each revision, follow CI and review to completion. Address valid findings with a change, or
 explain why they do not apply. Keep the PR description and validation evidence current.

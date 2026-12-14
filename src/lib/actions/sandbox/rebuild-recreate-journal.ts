@@ -10,6 +10,10 @@ import {
   checkpointGatewayAuthority,
   gatewayOwnerFromCheckpoint,
 } from "../../onboard/gateway-authority-checkpoint";
+import {
+  type RetainedRebuildRecovery,
+  retainedRebuildRecoveryRemediation,
+} from "../../domain/maintenance/orphan-detection";
 import { describeGatewayOwnerForError, sameGatewayOwner } from "../../onboard/gateway-ownership";
 import {
   GatewayAuthorityError,
@@ -32,6 +36,7 @@ import {
   fingerprintSandboxRecreateValue,
   ownSandboxRecreateTransaction,
   type SandboxRecreateSourcePresence,
+  type SandboxRecreateObservation,
   sandboxRecreatePhaseReached,
 } from "../../onboard/sandbox-recreate-transaction";
 import { isValidName } from "../../sandbox-name-contract";
@@ -395,7 +400,58 @@ export function findRebuildRecoveryBackup(
   return null;
 }
 
+/**
+ * Classify what an interrupted rebuild of this sandbox kept (#14323):
+ * `resumable` when `rebuild --yes` can recreate it from a journal-bound backup,
+ * `none` when no such recovery exists, and `unverified` when recovery state
+ * exists but cannot be read or validated. Advisory only: rebuild revalidates
+ * the journal, backup, and live state.
+ */
+export function classifyRetainedRebuildRecovery(sandboxName: string): RetainedRebuildRecovery {
+  try {
+    const transaction = onboardSession.loadRebuildSession(sandboxName)?.checkpoint?.sandboxRecreate;
+    const registryEntry = registry.getSandbox(sandboxName);
+    if (transaction?.sandboxName !== sandboxName || !registryEntry) return { kind: "none" };
+    // Use rebuild's own lookup. Backups and this journal are written under the
+    // invoking CLI's state root (NEMOCLAW_GATEWAY_PORT), not the journaled
+    // gateway's port, so a port-specific search would miss them.
+    const identity = { sandboxName, agentName: registryEntry.agent, transactionId: transaction.id };
+    const backup = findRebuildRecoveryBackup(identity);
+    if (!backup) return { kind: "none" };
+    // A replacement that was already accepted leaves only cleanup for rebuild;
+    // it does not recreate the sandbox from this backup.
+    const cleanupOnly =
+      isRebuildRecoveryCleanupOnly({ ...identity, backupManifest: backup }) ||
+      backup.rebuildPolicyHandoff?.retired === true ||
+      backup.rebuildMcpHandoff?.retired === true;
+    return { kind: cleanupOnly ? "none" : "resumable" };
+  } catch (error) {
+    // An unreadable or invalid marker is not proof that nothing was kept.
+    return { kind: "unverified", detail: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Remediation line for a missing sandbox's retained rebuild recovery, if any (#14323). */
+export function retainedRebuildRecoveryGuidance(
+  cliName: string,
+  sandboxName: string,
+): string | null {
+  return retainedRebuildRecoveryRemediation(
+    cliName,
+    sandboxName,
+    classifyRetainedRebuildRecovery(sandboxName),
+  );
+}
+
 /** Retire the bounded recovery record after restore and post-restore succeed. */
+export class RebuildRecoveryMarkerSyncError extends Error {
+  constructor(cause: unknown) {
+    super("The rebuild recovery marker was removed, but its directory could not be synchronized.", {
+      cause,
+    });
+  }
+}
+
 export function clearRebuildRecoveryBackup(
   input: RebuildRecoveryBackupIdentity & {
     readonly backupManifest: RebuildManifest;
@@ -408,7 +464,11 @@ export function clearRebuildRecoveryBackup(
     throw new Error("Rebuild recovery backup record is missing or changed.");
   }
   fs.unlinkSync(recoveryPath(manifest.backupPath));
-  syncDirectory(manifest.backupPath);
+  try {
+    syncDirectory(manifest.backupPath);
+  } catch (error) {
+    throw new RebuildRecoveryMarkerSyncError(error);
+  }
 }
 
 export type RetiredRebuildRecovery = Readonly<{
@@ -639,6 +699,45 @@ export function fingerprintRebuildRecreateTargetIntent(
 
 export const observeRebuildSandbox = observeSandboxOnGateway;
 
+/** A retained archive cannot prove that the surviving source has no newer writes. */
+function assertRetainedRebuildObservation(
+  transaction: CheckpointSandboxRecreateTransaction,
+  observation: SandboxRecreateObservation,
+  backupPath: string,
+): void {
+  if (observation.state === "missing") return;
+  if (
+    transaction.targetLiveIdentityFingerprint &&
+    observation.liveIdentityFingerprint === transaction.targetLiveIdentityFingerprint &&
+    observation.liveIdentityFingerprint !== transaction.sourceLiveIdentityFingerprint
+  )
+    return;
+  const detail =
+    observation.liveIdentityFingerprint === transaction.sourceLiveIdentityFingerprint
+      ? "The original sandbox still exists. The retained backup may exclude newer conversations or MCP changes."
+      : "The live same-name sandbox is not the journaled source or replacement.";
+  throw new Error(
+    `Cannot resume interrupted rebuild '${transaction.id}' for sandbox '${transaction.sandboxName}': ${detail} ` +
+      "No sandbox deletion was attempted. Preserve the sandbox, backup, and recovery files. " +
+      "Ask a NemoClaw maintainer to reconcile this interrupted rebuild before retrying. " +
+      `Backup: ${backupPath}`,
+  );
+}
+
+export function assertRetainedRebuildSourceAbsent(
+  sandboxName: string,
+  backupPath: string,
+  runtimeSelection?: OpenShellRuntimeSelection,
+): void {
+  const transaction = onboardSession.loadRebuildSession(sandboxName)?.checkpoint?.sandboxRecreate;
+  if (transaction?.sandboxName !== sandboxName) return;
+  assertRetainedRebuildObservation(
+    transaction,
+    observeRebuildSandbox(transaction, undefined, runtimeSelection),
+    backupPath,
+  );
+}
+
 export function assertRebuildRecoverySource(
   transaction: CheckpointSandboxRecreateTransaction,
   target: SandboxRecreateTarget,
@@ -653,6 +752,7 @@ export function assertRebuildRecoverySource(
 }
 
 export interface OpenRebuildRecreateJournalInput {
+  readonly retainedBackupPath?: string;
   readonly target: RebuildRecreateJournalTarget;
   readonly expectedGatewayAuthority: CheckpointGatewayAuthority;
   readonly agentName: string;
@@ -672,12 +772,20 @@ export function openRebuildRecreateJournal(
   input: OpenRebuildRecreateJournalInput,
 ): RebuildRecreateJournal {
   const { target, agentName, targetIntentFingerprint, log } = input;
+  const retainedTransaction = input.retainedBackupPath
+    ? onboardSession.loadSession()?.checkpoint?.sandboxRecreate
+    : null;
   const observeTarget = (
     runtimeSelection = input.runtimeSelection,
-  ): ReturnType<RebuildSandboxObserver> =>
-    input.observe
+  ): ReturnType<RebuildSandboxObserver> => {
+    const observation = input.observe
       ? input.observe(target)
       : observeRebuildSandbox(target, undefined, runtimeSelection);
+    if (retainedTransaction?.sandboxName === target.sandboxName && input.retainedBackupPath) {
+      assertRetainedRebuildObservation(retainedTransaction, observation, input.retainedBackupPath);
+    }
+    return observation;
+  };
   // Authority revalidation runs before the destroy phase. Handing the refusal
   // to the caller lets rebuild report the migration and its remedy instead of
   // crashing with a Node stack trace (#8103). The dedicated rebuild resolver
@@ -798,7 +906,9 @@ export function openRebuildRecreateJournal(
           `Cannot continue sandbox '${target.sandboxName}' replacement: OpenShell still reports the journaled source after delete.`,
         );
       }
-      advance("deleted");
+      // A replacement whose earlier create failed is already past deletion
+      // (#14323); confirming absence must not move its journal backward.
+      if (!sandboxRecreatePhaseReached(phase, "deleted")) advance("deleted");
     },
     completeAcceptedTarget: () => {
       if (!acceptedTarget) {

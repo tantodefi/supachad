@@ -39,12 +39,12 @@ vi.mock("../../inference/local", () => ({
   findReachableOllamaHost: vi.fn(() => "127.0.0.1"),
   isLocalProviderHostHealthy: vi.fn(() => true),
   probeLocalProviderHealth: vi.fn(() => ({ ok: true })),
+  probeOllamaAuthProxyHealth: vi.fn(() => ({ ok: true })),
 }));
 
 vi.mock("../../inference/ollama/proxy", () => ({
   ensureOllamaAuthProxy: vi.fn(() => true),
   isProxyHealthy: vi.fn(() => true),
-  probeOllamaAuthProxyHealth: vi.fn(() => ({ ok: true })),
 }));
 
 vi.mock("../../runner", () => ({
@@ -531,6 +531,26 @@ describe("connect inference route retries", () => {
         sandboxName: "alpha",
         target: { kind: "selected" },
         command: ["sh", "-c", expect.any(String)],
+      }),
+    );
+  });
+
+  it("pins the inference route probe to its persisted gateway", async () => {
+    runBuffered.mockResolvedValue(completed("OK 200"));
+
+    const result = await probeSandboxInferenceRoute(
+      "alpha",
+      { name: "hermes" },
+      {
+        gatewayName: "nemoclaw-8091",
+      },
+    );
+
+    expect(result).toMatchObject({ healthy: true, broken: false, httpStatus: 200 });
+    expect(runBuffered).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sandboxName: "alpha",
+        target: { kind: "named", gatewayName: "nemoclaw-8091" },
       }),
     );
   });

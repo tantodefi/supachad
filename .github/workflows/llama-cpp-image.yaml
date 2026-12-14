@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish a run-unique candidate from main
+        description: Publish a run-unique candidate from v0
         required: true
         default: false
         type: boolean
@@ -45,7 +45,7 @@ concurrency:
 
 jobs:
   config:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || inputs.publisher_call
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0' || inputs.publisher_call
     name: Compile declarative image configuration
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -130,7 +130,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 24.18.1
+          node-version: 24.22.1
 
       - name: Install reviewed npm
         uses: ./.github/actions/setup-reviewed-npm
@@ -305,7 +305,7 @@ jobs:
       - name: Set up Node.js for native cancellation proof
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 24.18.1
+          node-version: 24.22.1
 
       - name: Install reviewed npm
         uses: ./.github/actions/setup-reviewed-npm

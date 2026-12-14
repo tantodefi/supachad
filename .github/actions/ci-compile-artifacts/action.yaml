@@ -4,20 +4,26 @@
 name: ci-compile-artifacts
 description: Restore or build the complete CLI and plugin outputs for the checked-out commit.
 
+inputs:
+  package-mode:
+    description: Source of reviewed dependency packages.
+    required: false
+    default: auto
+
 runs:
   using: composite
   steps:
     - name: Setup Node.js
       uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
       with:
-        node-version: "24.18.1"
+        node-version: "24.22.1"
         cache: npm
         cache-dependency-path: |
           package-lock.json
           nemoclaw/package-lock.json
 
     - name: Install reviewed npm
-      uses: NVIDIA/NemoClaw/.github/actions/setup-reviewed-npm@98669f24d35f18e49b6b2769cd68709509ea24f2
+      uses: NVIDIA/NemoClaw/.github/actions/setup-reviewed-npm@eb615c2bfe9c30959cd809702ee383398ce728bd
 
     - name: Identify compiled output
       id: identity
@@ -42,9 +48,10 @@ runs:
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       env:
-        NODE_AUTH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
-        GITHUB_TOKEN: ${{ github.event_name == 'pull_request' && github.token || '' }}
-      run: bash "$GITHUB_ACTION_PATH/../ci-install-dependencies.sh"
+        PACKAGE_MODE: ${{ inputs.package-mode }}
+        NODE_AUTH_TOKEN: ${{ github.event_name == 'push' && inputs.package-mode != 'artifact' && github.token || '' }}
+        GITHUB_TOKEN: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && env.UPGRADE_PR_NUMBER != '' && env.CANDIDATE_SHA != '' && env.UPGRADE_BASE_SHA != '' && env.CANDIDATE_SHA != env.UPGRADE_BASE_SHA)) && github.token || '' }}
+      run: bash "$GITHUB_ACTION_PATH/../ci-install-dependencies.sh" full "$PACKAGE_MODE"
 
     - name: Compile CLI and plugin
       if: steps.cache.outputs.cache-hit != 'true'

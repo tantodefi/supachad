@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { shouldReconcileRestoredOpenClawSelection } from "./onboard-recreate-journal";
+import { shouldReconcileRestoredSelection } from "./onboard-recreate-journal";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -22,6 +22,12 @@ import type { Session } from "../state/onboard-session";
 import * as onboardSession from "../state/onboard-session";
 import * as registry from "../state/registry";
 import { fingerprintSandboxRecreateValue } from "./sandbox-recreate-transaction";
+import {
+  createHermesSwitchyardRoutingIntent,
+  encodeHermesSwitchyardRoutingIntent,
+  HERMES_SWITCHYARD_ROUTING_ENV,
+} from "../hermes-switchyard-routing";
+import { hermesSwitchyardRoutingCreateIntentFields } from "./sandbox-reuse";
 import {
   fingerprintOnboardRecreateTargetIntent,
   type OnboardRecreateTargetIntent,
@@ -161,11 +167,56 @@ describe("non-resumed onboard replacement journal (#7735)", () => {
   function open(intent: OnboardRecreateTargetIntent = BASE_INTENT, target = NON_DEFAULT_TARGET) {
     return openOnboardRecreateJournal({
       target,
-      agentName: "openclaw",
+      agentName: intent.agent ?? "openclaw",
       intent,
       note: vi.fn(),
     });
   }
+
+  it("rejects changed routing after a Hermes replacement was accepted (#13862)", () => {
+    const routing = createHermesSwitchyardRoutingIntent({
+      efficient: { provider: "nvidia-prod", model: "efficient-model" },
+      capable: { provider: "openai-api", model: "capable-model" },
+    });
+    const intent = {
+      ...BASE_INTENT,
+      agent: "hermes",
+      ...hermesSwitchyardRoutingCreateIntentFields("hermes", {
+        [HERMES_SWITCHYARD_ROUTING_ENV]: encodeHermesSwitchyardRoutingIntent(routing),
+      }),
+    };
+    const first = open(intent);
+    first.advance("deleting");
+    mocks.captureOpenshell.mockReturnValue(absentProbe());
+    first.confirmDeleted();
+    first.advance("creating");
+    mocks.captureOpenshell.mockReturnValue(replacementProbe());
+    first.recordCreated({ state: "ready", liveIdentityFingerprint: REPLACEMENT_FINGERPRINT });
+    first.advance("registry_committing");
+    vi.spyOn(registry, "getSandbox").mockReturnValue({
+      name: "alpha",
+      agent: "hermes",
+      gatewayName: "nemoclaw-9090",
+      gatewayPort: 9090,
+      ...first.registrationFields,
+    } as registry.SandboxEntry);
+    session = JSON.parse(JSON.stringify(session));
+    const saved = structuredClone(session);
+    expect(open(intent).acceptedTarget).toBe(true);
+    expect(() => open({ ...BASE_INTENT, agent: "hermes" })).toThrow(
+      "different recreate transaction",
+    );
+    expect(() =>
+      open({
+        ...intent,
+        switchyardRouting: createHermesSwitchyardRoutingIntent({
+          efficient: { provider: "nvidia-prod", model: "changed-efficient-model" },
+          capable: { provider: "openai-api", model: "capable-model" },
+        }),
+      }),
+    ).toThrow("different recreate transaction");
+    expect(session.checkpoint?.sandboxRecreate).toEqual(saved.checkpoint?.sandboxRecreate);
+  });
 
   it("retains explicit OpenClaw selection reconciliation when resuming its journal (#12667)", () => {
     openOnboardRecreateJournal({
@@ -615,10 +666,40 @@ describe("restored selection override admission", () => {
       modelChanged: true,
       expected: false,
     },
+    {
+      label: "Deep Agents forced provider switch",
+      agent: "langchain-deepagents-code",
+      custom: false,
+      forced: true,
+      unknown: false,
+      providerChanged: true,
+      modelChanged: false,
+      expected: true,
+    },
+    {
+      label: "Deep Agents fresh provider switch",
+      agent: "langchain-deepagents-code",
+      custom: false,
+      forced: false,
+      unknown: false,
+      providerChanged: true,
+      modelChanged: false,
+      expected: true,
+    },
+    {
+      label: "Deep Agents custom image",
+      agent: "langchain-deepagents-code",
+      custom: true,
+      forced: true,
+      unknown: false,
+      providerChanged: true,
+      modelChanged: false,
+      expected: false,
+    },
   ])(
     "bounds reconciliation for $label (#12667)",
     ({ agent, custom, forced, expected, ...drift }) => {
-      expect(shouldReconcileRestoredOpenClawSelection(agent, custom, forced, drift)).toBe(expected);
+      expect(shouldReconcileRestoredSelection(agent, custom, forced, drift)).toBe(expected);
     },
   );
 });

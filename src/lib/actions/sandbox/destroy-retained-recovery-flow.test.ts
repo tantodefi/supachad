@@ -2,15 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash } from "node:crypto";
+import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
 
 import {
+  configureFailedGatewayList,
   createDestroyHarness,
   resetDestroyModuleCache,
+  sandboxListJson,
 } from "../../../../test/helpers/destroy-flow-test-harness";
 import type { SessionCancellationRecovery } from "../../state/onboard-session";
 import type { RetainedSandboxRecoveryRecord } from "../../state/onboard-session/retained-sandbox-recovery";
+import { GATEWAY_PORT } from "../../core/ports";
+import { getNemoclawStateRoot, nemoclawStateRoot, resolveHome } from "../../state/state-root";
 
 function retainedRecoveryRecord(sandboxId = "sb-alpha"): RetainedSandboxRecoveryRecord {
   return {
@@ -196,6 +201,7 @@ describe("destroySandbox retained recovery flow", () => {
         expect.stringContaining(
           `Diagnostic reference: retained recovery record ID ${recovery.recordId}`,
         ),
+        expect.stringMatching(/backup/i),
       ]);
     },
   );
@@ -261,6 +267,101 @@ describe("destroySandbox retained recovery flow", () => {
       );
       expect(harness.resolveRetainedSandboxRecoverySpy).not.toHaveBeenCalled();
       expect(harness.removeSandboxSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it(
+    "rejects an ambient gateway endpoint override before identity-free recovery probing",
+    { timeout: 30_000 },
+    async () => {
+      vi.stubEnv("OPENSHELL_GATEWAY_ENDPOINT", "https://foreign.invalid");
+      vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+      const recovery = retainedRecoveryRecordWithoutIdentity();
+      const harness = createDestroyHarness({
+        sandboxPresent: false,
+        dockerRunResult: { status: 0, stdout: "" },
+        registryEntryOverrides: { lifecycleGeneration: recovery.lifecycleGeneration! },
+        retainedRecoveryRecords: [recovery],
+      });
+      harness.sessionState.cancellationRecovery = cancellationRecoveryFor(recovery);
+
+      await expect(harness.destroySandbox("alpha", { yes: true })).rejects.toThrow(
+        "OpenShell may bypass the gateway recorded for this sandbox",
+      );
+
+      expect(harness.captureOpenshellSpy).not.toHaveBeenCalled();
+      expect(harness.runOpenshellSpy).not.toHaveBeenCalledWith(
+        ["gateway", "select", expect.any(String)],
+        expect.anything(),
+      );
+      expect(harness.runOpenshellSpy).not.toHaveBeenCalledWith(
+        ["sandbox", "delete", "alpha"],
+        expect.anything(),
+      );
+    },
+  );
+
+  it(
+    "preserves a live gateway during identity-free recovery without global gateway state",
+    { timeout: 30_000 },
+    async () => {
+      const recovery = retainedRecoveryRecordWithoutIdentity();
+      const harness = createDestroyHarness({
+        sandboxPresent: false,
+        dockerRunResult: { status: 0, stdout: "" },
+        registryEntryOverrides: { lifecycleGeneration: recovery.lifecycleGeneration! },
+        retainedRecoveryRecords: [recovery],
+      });
+      harness.sessionState.cancellationRecovery = cancellationRecoveryFor(recovery);
+      configureFailedGatewayList(harness);
+      vi.stubEnv("OPENSHELL_GATEWAY", "");
+
+      harness.captureOpenshellSpy
+        .mockReturnValueOnce({
+          status: 0,
+          output: "[]",
+          stdout: "[]",
+          stderr: "",
+        })
+        .mockReturnValue({
+          status: 0,
+          output: sandboxListJson(["survivor"]),
+          stdout: sandboxListJson(["survivor"]),
+          stderr: "",
+        });
+
+      await expect(
+        harness.destroySandbox("alpha", { yes: true, cleanupGateway: true }),
+      ).rejects.toThrow("process.exit(1)");
+
+      expect(harness.captureOpenshellSpy).toHaveBeenNthCalledWith(
+        1,
+        ["sandbox", "list", "-g", recovery.gatewayName, "--output", "json"],
+        expect.objectContaining({ replaceEnv: true }),
+      );
+      expect(harness.captureOpenshellSpy).toHaveBeenNthCalledWith(
+        2,
+        ["sandbox", "list", "-g", recovery.gatewayName],
+        expect.objectContaining({ replaceEnv: true }),
+      );
+      const initialProbeOptions = harness.captureOpenshellSpy.mock.calls[0]?.[1];
+      const finalProbeOptions = harness.captureOpenshellSpy.mock.calls[1]?.[1];
+      expect(initialProbeOptions?.env).not.toHaveProperty("OPENSHELL_GATEWAY");
+      expect(finalProbeOptions?.env).not.toHaveProperty("OPENSHELL_GATEWAY");
+      expect(harness.cleanupGatewaySpy).not.toHaveBeenCalled();
+      expect(harness.runOpenshellSpy).not.toHaveBeenCalledWith(
+        ["gateway", "list", "-o", "json"],
+        expect.anything(),
+      );
+      expect(harness.runOpenshellSpy).not.toHaveBeenCalledWith(
+        ["gateway", "select", expect.any(String)],
+        expect.anything(),
+      );
+      expect(harness.runOpenshellSpy).not.toHaveBeenCalledWith(
+        ["sandbox", "delete", "alpha"],
+        expect.anything(),
+      );
+      expect(harness.removeSandboxSpy).toHaveBeenCalledWith("alpha");
     },
   );
 
@@ -462,6 +563,12 @@ describe("destroySandbox retained recovery flow", () => {
         },
         retainedRecoveryRecords: [recovery],
       });
+      harness.captureOpenshellSpy.mockReturnValue({
+        status: 0,
+        output: "[]",
+        stdout: "[]",
+        stderr: "",
+      });
 
       await expect(harness.destroySandbox("alpha", { yes: true })).resolves.toBeUndefined();
 
@@ -575,6 +682,15 @@ describe("destroySandbox retained recovery flow", () => {
         },
         retainedRecoveryRecords: [recovery],
         ...(sandboxListResult ? { sandboxListResult } : {}),
+      });
+      const captureResult = sandboxListResult ?? {
+        status: 0,
+        stdout: sandboxListJson(["alpha"]),
+        stderr: "",
+      };
+      harness.captureOpenshellSpy.mockReturnValue({
+        ...captureResult,
+        output: captureResult.stdout ?? "",
       });
 
       await expect(harness.destroySandbox("alpha", { yes: true })).rejects.toThrow(
@@ -787,21 +903,64 @@ describe("destroySandbox retained recovery flow", () => {
         { sandboxName: "alpha", gatewayPort: matchingRecovery.gatewayPort },
         { recoverySandboxName: "alpha" },
       );
-      expect(harness.selectGatewaySpy).toHaveBeenCalledWith(
-        "alpha",
-        matchingRecovery.gatewayName,
-        expect.objectContaining({ selectGateway: expect.any(Function) }),
-        undefined,
+      expect(harness.runOpenshellSpy).toHaveBeenCalledWith(
+        ["sandbox", "list", "-g", matchingRecovery.gatewayName, "-o", "json"],
+        expect.objectContaining({ ignoreError: true }),
       );
-      expect(harness.gatewayPinsAtSandboxList).toEqual([matchingRecovery.gatewayName]);
       expect(exitSpy).not.toHaveBeenCalled();
     },
   );
 
-  it(
-    "refuses destroy when observed Docker identity matches multiple retained records (#10547)",
+  const backupPath = path.join(getNemoclawStateRoot(), "rebuild-backups", "alpha", "2026-11-23");
+  const backupRecord = {
+    version: 2,
+    sandboxName: "alpha",
+    timestamp: "2026-11-23T00:00:00.000Z",
+    agentType: "openclaw",
+    agentVersion: null,
+    expectedVersion: null,
+    nativeState: { root: "/sandbox", archive: "native-home.tar", sha256: "a".repeat(64) },
+    backupPath,
+    blueprintDigest: null,
+    backupComplete: true,
+  };
+  const unconfirmedBackupMessage =
+    "  NemoClaw could not identify a backup location for 'alpha'. Backup files or unreadable records may still exist under the NemoClaw rebuild-backups directory. Inspect it before any manual cleanup.";
+  it.each([
+    {
+      backupState: "recorded",
+      lookup: () => backupRecord,
+      expectedMessage: `  Latest backup record lists: ${backupPath} (native-home.tar should hold the agent home and workspace). NemoClaw has not verified this recorded location or archive. Confirm the location, copy the backup somewhere safe, and verify its contents before any manual cleanup.`,
+    },
+    {
+      backupState: "unconfirmed",
+      lookup: () => null,
+      expectedMessage: unconfirmedBackupMessage,
+    },
+    ...[
+      "/tmp/untrusted-location",
+      path.join(getNemoclawStateRoot(), "rebuild-backups", "other", "untrusted-location"),
+      `${backupPath}/../untrusted-location`,
+      `${backupPath}\u001b]52;c;untrusted-location\u0007`,
+      `${backupPath}\nuntrusted-location`,
+      `${backupPath}\u202euntrusted-location`,
+    ].map((untrustedPath) => ({
+      backupState: `untrusted ${JSON.stringify(untrustedPath)}`,
+      lookup: () => ({ ...backupRecord, backupPath: untrustedPath }),
+      expectedMessage: unconfirmedBackupMessage,
+    })),
+    {
+      backupState: "unreadable",
+      lookup: () => {
+        throw new Error("permission denied");
+      },
+      expectedMessage:
+        "  NemoClaw could not read the rebuild-backups directory for 'alpha', so it cannot say whether a backup exists. Check the directory permissions before any manual cleanup.",
+    },
+  ])(
+    "refuses ambiguous retained recovery and reports $backupState backup evidence (#10547, #14323)",
     { timeout: 30_000 },
-    async () => {
+    async ({ lookup, expectedMessage }) => {
       const firstRecovery = retainedRecoveryRecord();
       const secondRecovery = {
         ...firstRecovery,
@@ -810,13 +969,14 @@ describe("destroySandbox retained recovery flow", () => {
         createAttemptNonce: "d".repeat(62),
       };
       const harness = createDestroyHarness({
-        registryEntryPresent: false,
+        registryEntryPresent: true,
         dockerRunResult: {
           status: 0,
           stdout: `${"a".repeat(64)}\topenshell\tdefault\tsb-alpha`,
         },
         retainedRecoveryRecords: [firstRecovery, secondRecovery],
       });
+      harness.getLatestBackupSpy.mockImplementation(lookup);
 
       await expect(harness.destroySandbox("alpha", { yes: true })).rejects.toThrow(
         "process.exit(1)",
@@ -825,11 +985,72 @@ describe("destroySandbox retained recovery flow", () => {
       expect(harness.errorSpy).toHaveBeenCalledWith(
         expect.stringContaining("could not select exactly one recovery record"),
       );
+      expect(harness.getLatestBackupSpy).toHaveBeenCalledWith("alpha", GATEWAY_PORT);
+      const backupMessages = harness.errorSpy.mock.calls
+        .map(([message]) => String(message))
+        .filter((message) => /backup/i.test(message));
+      expect(backupMessages).toEqual([expectedMessage]);
+      expect(harness.errorSpy.mock.calls.flat().join("\n")).not.toMatch(
+        /untrusted-location|[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202e]/u,
+      );
       expect(harness.runOpenshellSpy).not.toHaveBeenCalledWith(
         ["sandbox", "delete", "alpha"],
         expect.anything(),
       );
       expect(harness.resolveRetainedSandboxRecoverySpy).not.toHaveBeenCalled();
+      expect(harness.removeSandboxSpy).not.toHaveBeenCalled();
+    },
+  );
+  it("uses only the owning registry root for ambiguous recovery", { timeout: 30_000 }, async () => {
+    const ownerPort = GATEWAY_PORT === 29081 ? 29082 : 29081;
+    const first = retainedRecoveryRecord();
+    const harness = createDestroyHarness({
+      registryGatewayPort: ownerPort,
+      registryEntryOverrides: { gatewayPort: ownerPort, gatewayName: `nemoclaw-${ownerPort}` },
+      retainedRecoveryRecords: [first, { ...first, recordId: "e".repeat(64) }],
+      dockerRunResult: { status: 0, stdout: `${"a".repeat(64)}\topenshell\tdefault\tsb-alpha` },
+    });
+    const ownerPath = path.join(
+      nemoclawStateRoot(resolveHome(), ownerPort),
+      "rebuild-backups",
+      "alpha",
+      "2026-11-23",
+    );
+    harness.getLatestBackupSpy.mockImplementation((_name, port) => ({
+      ...backupRecord,
+      backupPath: port === ownerPort ? ownerPath : "/tmp/wrong-gateway-canary",
+    }));
+    await expect(harness.destroySandbox("alpha", { yes: true })).rejects.toThrow("process.exit(1)");
+    const output = harness.errorSpy.mock.calls.flat().join("\n");
+    expect(output).not.toContain("wrong-gateway-canary");
+    expect(harness.getLatestBackupSpy).toHaveBeenCalledExactlyOnceWith("alpha", ownerPort);
+    expect(output).toContain(`Latest backup record lists: ${ownerPath}`);
+    expect(harness.resolveRetainedSandboxRecoverySpy).not.toHaveBeenCalled();
+    expect(harness.removeSandboxSpy).not.toHaveBeenCalled();
+  });
+  it(
+    "does not select an ambient backup when registry ownership is unknown",
+    { timeout: 30_000 },
+    async () => {
+      const first = retainedRecoveryRecord();
+      const harness = createDestroyHarness({
+        registryEntryPresent: false,
+        retainedRecoveryRecords: [first, { ...first, recordId: "e".repeat(64) }],
+        dockerRunResult: { status: 0, stdout: `${"a".repeat(64)}\topenshell\tdefault\tsb-alpha` },
+      });
+      harness.getLatestBackupSpy.mockReturnValue({
+        ...backupRecord,
+        backupPath: "/tmp/wrong-gateway-canary",
+      });
+      await expect(harness.destroySandbox("alpha", { yes: true })).rejects.toThrow(
+        "process.exit(1)",
+      );
+      expect(harness.getLatestBackupSpy).not.toHaveBeenCalled();
+      const output = harness.errorSpy.mock.calls.flat().join("\n");
+      expect(output).toContain("could not identify a backup location");
+      expect(output).not.toContain("wrong-gateway-canary");
+      expect(harness.resolveRetainedSandboxRecoverySpy).not.toHaveBeenCalled();
+      expect(harness.removeSandboxSpy).not.toHaveBeenCalled();
     },
   );
 });

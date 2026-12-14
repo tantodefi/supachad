@@ -26,13 +26,14 @@
 #
 # Requires: git, gh (authenticated). Env knobs:
 #   BASE_BRANCH   (default: chad-dev)      — the fork branch to keep current
-#   UPSTREAM_REF  (default: upstream/main)
+#   UPSTREAM_REF  (default: upstream/v0; upstream main is an installer-only
+#                  orphan since 2026-12-07 and v1 is an unrelated rewrite)
 #   DRY_RUN=1                              — do everything except push + PR
 
 set -euo pipefail
 
 BASE_BRANCH="${BASE_BRANCH:-chad-dev}"
-UPSTREAM_REF="${UPSTREAM_REF:-upstream/main}"
+UPSTREAM_REF="${UPSTREAM_REF:-upstream/v0}"
 DRY_RUN="${DRY_RUN:-}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 SYNC_BRANCH="chad/upstream-sync-${STAMP}"

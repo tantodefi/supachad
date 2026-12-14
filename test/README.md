@@ -17,6 +17,21 @@ The test directory uses execution lanes first and behavior areas second.
 Other `*.test.js` and `*.test.ts` files outside the dedicated lanes above belong to the `integration` project.
 The project globs in `vitest.config.ts` must remain disjoint and exhaustive.
 
+## Early changed-input validation
+
+Run `npm run test:changed -- --changed=origin/v0` for a PR targeting `v0`.
+For another target branch, replace `origin/v0` with that PR's authenticated base ref.
+The default comparison is `HEAD`; staged, unstaged, deleted, and untracked inputs are included.
+The command runs source and integration projects, including mapped tests for files that Vitest cannot import.
+It reuses `test/helpers/vitest-watch-triggers.ts`; add concrete opaque-input relationships there.
+The selection report lists changed inputs, mapped tests, and unmapped opaque inputs.
+Unmapped inputs need inspection; a successful selected run does not establish their coverage.
+The related-test child has a 30-minute deadline. The existing `NEMOCLAW_EXEC_TIMEOUT` value in milliseconds can raise this deadline.
+The command terminates the child on expiry and reports the effective timeout, signal, and failure status.
+Inspect retained test resources before retrying a timed-out run.
+The final report records wall time and exit status. Compare like-for-like inputs before claiming a speed improvement.
+Live, installer, and compiled-package qualification retain their own commands and prerequisites.
+
 ## Shared test code
 
 - Put passive inputs in `fixtures/`.
@@ -46,6 +61,27 @@ When a defect escapes normal controls, record the product cause, detection gap, 
 prevention evidence in the issue or pull request. Search a bounded set of sibling paths for the same
 failure class. Fix sibling instances only when they share the cause and fit the current scope.
 
+### Managed npm offline image build
+
+The focused tar remediation tests reject subprocess use in the tar replacement path. The opt-in
+image regression also runs the real remediator in a Docker build step with `--network=none`, using a cached Node 24.22.1 image,
+the reviewed npm 12.2.1 archive, and an installed managed messaging graph. It verifies tar 8.1.0,
+npm/npx startup, repeatability, an unchanged lock, and rejection of tampered tar code before replacement.
+The npm archive is authenticated against the repository lock before extraction.
+
+```bash
+NEMOCLAW_OFFLINE_NPM_TEST_IMAGE='<cached image for the selected architecture>' \
+NEMOCLAW_OFFLINE_NPM_TEST_RUNTIME='<absolute path to the installed messaging graph>' \
+NEMOCLAW_OFFLINE_NPM_TEST_ARCHIVE='<absolute path to npm-12.2.1.tgz>' \
+npx vitest run --project integration test/agents/openclaw/openclaw-managed-npm-offline-image.test.ts
+```
+
+The managed-image PR workflow runs this test in both native OpenClaw jobs (`amd64` and `arm64`).
+It uses the cached base image, installs and remediates the locked messaging graph without lifecycle scripts,
+authenticates the npm archive, and removes its temporary fixtures after execution.
+For manual qualification, run once per architecture. Ordinary integration runs skip this Docker test when its inputs are absent.
+It qualifies the remediation build step; the complete managed-image builds remain separate CI gates.
+
 ### Native llama.cpp cancellation on Docker
 
 Run the opt-in cancellation regression against an approved local Docker daemon, a cached
@@ -74,6 +110,29 @@ The native llama.cpp image PR workflow supplies the pinned model and runs this t
 image it builds, on CPU. Other jobs skip it when the image or model variable is absent.
 A passing manual run proves the bridge cancellation path with the approved CPU image; it does not prove OpenShell
 onboarding, production CUDA image qualification, or the complete supported E2E fanout.
+
+### Native Hermes Discord status
+
+Managed-image PR builds run the native Hermes Discord contract on the local image on AMD64 and ARM64.
+For same-repository PRs, they also qualify the published immutable digest before exporting its contract.
+Release builds qualify the published digest before promotion.
+Protected multiarch qualification runs the contract before recording evidence.
+All three paths run the existing package-contract test with the selected immutable image.
+It mounts the compiled CLI and checkout read-only in the image under test, disables networking,
+and provides an empty Hermes home and temporary caches.
+
+To run it on Linux, build the CLI and select a cached immutable Hermes image for the native platform.
+Use Linux dependencies that match the image's architecture:
+
+```bash
+npm run build:cli
+npx --no-install tsx scripts/checks/run-hermes-discord-runtime-contract.mts --image '<image@sha256:digest>' --platform linux/amd64
+```
+
+The test uses Hermes's installed runtime writer and the compiled channel status action. It checks
+authentication rejection, connected recovery, dead-writer uncertainty and native-error redaction.
+It does not contact Discord or prove message delivery. Ordinary package-contract runs skip the test;
+the qualification command supplies `NEMOCLAW_HERMES_RUNTIME_TEST=1` inside the image.
 
 ## Test contracts
 

@@ -10,6 +10,12 @@ import YAML from "yaml";
 import assert from "node:assert/strict";
 import { describe, expect, it, vi } from "vitest";
 import * as installerPins from "../../../scripts/checks/extract-installer-pins.mts";
+import { runCandidateOpenShellCli } from "../../support/candidate-openshell-version-cli";
+import evidence from "../fixtures/openshell-runtime-provenance-v0.1.7.json" with { type: "json" };
+import evidence0111 from "../fixtures/openshell-runtime-provenance-v0.1.11.json" with { type: "json" };
+import evidence0112 from "../fixtures/openshell-runtime-provenance-v0.1.12.json" with { type: "json" };
+import evidence0110 from "../fixtures/openshell-runtime-provenance-v0.1.10.json" with { type: "json" };
+import evidence019 from "../fixtures/openshell-runtime-provenance-v0.1.9.json" with { type: "json" };
 import {
   candidateOpenShellVersion,
   reviewedOpenShellMcpRuntime,
@@ -24,6 +30,31 @@ const blueprint = readFileSync(
 const blueprintVersions = [...blueprint.matchAll(/^max_openshell_version: "(\d+\.\d+\.\d+)"$/gm)];
 assert.equal(blueprintVersions.length, 1, "Expected one blueprint OpenShell pin");
 const pinnedVersion = blueprintVersions[0]![1]!;
+// Independent upstream evidence is the oracle; production must not read this test fixture.
+function expectedRuntimeFromEvidence(
+  release:
+    | typeof evidence
+    | typeof evidence019
+    | typeof evidence0110
+    | typeof evidence0111
+    | typeof evidence0112,
+) {
+  return {
+    supervisorImage: release.supervisor.image,
+    provenance: {
+      schemaVersion: 1,
+      sourceRepository: release.source.repository,
+      releaseTag: release.releaseTag,
+      sourceSha: release.source.commit,
+      artifacts: {
+        cli: { binarySha256: release.artifacts.cli.binarySha256 },
+        gateway: { binarySha256: release.artifacts.gateway.binarySha256 },
+        standaloneSandbox: { binarySha256: release.artifacts.standaloneSandbox.binarySha256 },
+      },
+    },
+  };
+}
+const expected017Runtime = expectedRuntimeFromEvidence(evidence);
 function sourceResponse(url: string) {
   const parsed = new URL(url, "https://api.github.com");
   expect(parsed.searchParams.get("ref")).toBe(sha);
@@ -45,6 +76,54 @@ describe("candidate OpenShell selection", () => {
       /^\d+\.\d+\.\d+$/,
     );
     expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([
+    {
+      scenario: "current trusted release",
+      upgradeVersion: undefined,
+      expectedVersion: pinnedVersion,
+    },
+    { scenario: "reviewed 0.1.7", upgradeVersion: "0.1.7", expectedVersion: "0.1.7" },
+    { scenario: "reviewed 0.1.10", upgradeVersion: "0.1.10", expectedVersion: "0.1.10" },
+    { scenario: "reviewed 0.1.11", upgradeVersion: "0.1.11", expectedVersion: "0.1.11" },
+    {
+      scenario: "reviewed 0.1.12 without reviews",
+      upgradeVersion: "0.1.12",
+      expectedVersion: "0.1.12",
+    },
+    {
+      scenario: "already selected release",
+      upgradeVersion: pinnedVersion,
+      expectedVersion: pinnedVersion,
+    },
+  ])(
+    "passes candidate selection through the MCP CLI output for $scenario",
+    async ({ upgradeVersion, expectedVersion }) => {
+      const actual = await runCandidateOpenShellCli({ upgradeVersion });
+      const expected =
+        expectedVersion === "0.1.7"
+          ? expected017Runtime
+          : expectedVersion === "0.1.10"
+            ? expectedRuntimeFromEvidence(evidence0110)
+            : expectedVersion === "0.1.12"
+              ? expectedRuntimeFromEvidence(evidence0112)
+              : expectedVersion === "0.1.11"
+                ? expectedRuntimeFromEvidence(evidence0111)
+                : reviewedOpenShellMcpRuntime(expectedVersion);
+      expect(actual.selected).toBe(expectedVersion);
+      expect(actual.status, actual.diagnostic).toBe(0);
+      expect(actual.emitted.version).toBe(expectedVersion);
+      expect(actual.emitted.supervisor_image).toBe(expected.supervisorImage);
+      expect(JSON.parse(actual.emitted.runtime_provenance!)).toEqual(expected.provenance);
+    },
+  );
+
+  it("rejects a candidate without reviewed MCP runtime provenance before emitting output", async () => {
+    const actual = await runCandidateOpenShellCli({ upgradeVersion: "9.8.7" });
+    expect(actual.status, actual.diagnostic).toBe(1);
+    expect(actual.stderr).toContain("no reviewed MCP runtime provenance");
+    expect(actual.outputExists).toBe(false);
   });
 
   it("returns the trusted verifier's selection without substituting a workflow pin", async () => {
@@ -199,6 +278,44 @@ function prepareRuntimeFixture(
 }
 
 describe("reviewed candidate MCP runtime evidence", () => {
+  it("binds OpenShell 0.1.5 to the verified upstream release artifacts", () => {
+    expect(reviewedOpenShellMcpRuntime("0.1.5")).toEqual({
+      supervisorImage:
+        "ghcr.io/nvidia/openshell/supervisor@sha256:fabcd01f656e9d23df4386f82e80b4f48b90f3452d7d5c58889007643a069161",
+      provenance: {
+        schemaVersion: 1,
+        sourceRepository: "NVIDIA/OpenShell",
+        releaseTag: "v0.1.5",
+        sourceSha: "bdb956f2cd65a635f1294fccf1d138d263bf650f",
+        artifacts: {
+          cli: {
+            binarySha256: "446f766842d2bf03abc37b56a3f5a3e46b96140b5b6c305d3f168d67921fd271",
+          },
+          gateway: {
+            binarySha256: "c8fa78fd49f245978f64d038207ce0205d98fcdd48bf115bae8a0b9f4f4d5003",
+          },
+          standaloneSandbox: {
+            binarySha256: "65aa2a2afb96e7d1351c1d197ded7a966e20bcad68e18a58a94621a8f23769bc",
+          },
+        },
+      },
+    });
+  });
+
+  it.each([
+    ["0.1.7", evidence],
+    ["0.1.9", evidence019],
+    ["0.1.10", evidence0110],
+    ["0.1.11", evidence0111],
+    ["0.1.12", evidence0112],
+  ] as const)(
+    "binds OpenShell %s to the reviewed upstream release evidence",
+    (version, release) => {
+      expect(release.releaseTag).toBe(`v${version}`);
+      expect(reviewedOpenShellMcpRuntime(version)).toEqual(expectedRuntimeFromEvidence(release));
+    },
+  );
+
   it.each(
     [
       ["0.0.116", "mcp-bridge", "mcp-bridge-deepagents"],
@@ -211,6 +328,24 @@ describe("reviewed candidate MCP runtime evidence", () => {
       ["0.1.2", "openshell-credential-generation-window", "openshell-credential-generation-window"],
       ["0.1.3", "mcp-bridge", "mcp-bridge-deepagents"],
       ["0.1.3", "openshell-credential-generation-window", "openshell-credential-generation-window"],
+      ["0.1.5", "mcp-bridge", "mcp-bridge-deepagents"],
+      ["0.1.5", "openshell-credential-generation-window", "openshell-credential-generation-window"],
+      ["0.1.7", "mcp-bridge", "mcp-bridge-deepagents"],
+      ["0.1.7", "openshell-credential-generation-window", "openshell-credential-generation-window"],
+      ["0.1.9", "mcp-bridge", "mcp-bridge-deepagents"],
+      ["0.1.9", "openshell-credential-generation-window", "openshell-credential-generation-window"],
+      ["0.1.10", "mcp-bridge", "mcp-bridge-deepagents"],
+      [
+        "0.1.10",
+        "openshell-credential-generation-window",
+        "openshell-credential-generation-window",
+      ],
+      ["0.1.11", "mcp-bridge", "mcp-bridge-deepagents"],
+      [
+        "0.1.11",
+        "openshell-credential-generation-window",
+        "openshell-credential-generation-window",
+      ],
     ].flatMap(([version, job, artifact]) => [
       [version, job, artifact, "local"],
       [version, job, artifact, "path"],
@@ -234,34 +369,42 @@ describe("reviewed candidate MCP runtime evidence", () => {
     },
   );
 
-  it.each([
-    ["mcp-bridge", "mcp-bridge-deepagents", "cli", "openshell"],
-    ["mcp-bridge", "mcp-bridge-deepagents", "gateway", "openshell-gateway"],
-    ["mcp-bridge", "mcp-bridge-deepagents", "standaloneSandbox", "openshell-sandbox"],
+  it.each(
     [
-      "openshell-credential-generation-window",
-      "openshell-credential-generation-window",
-      "cli",
-      "openshell",
-    ],
-    [
-      "openshell-credential-generation-window",
-      "openshell-credential-generation-window",
-      "gateway",
-      "openshell-gateway",
-    ],
-    [
-      "openshell-credential-generation-window",
-      "openshell-credential-generation-window",
-      "standaloneSandbox",
-      "openshell-sandbox",
-    ],
-  ])(
-    "rejects altered binaries in %s before writing %s provenance for %s",
-    (job, artifact, role, binary) => {
+      ["mcp-bridge", "mcp-bridge-deepagents", "cli", "openshell"],
+      ["mcp-bridge", "mcp-bridge-deepagents", "gateway", "openshell-gateway"],
+      ["mcp-bridge", "mcp-bridge-deepagents", "standaloneSandbox", "openshell-sandbox"],
+      [
+        "openshell-credential-generation-window",
+        "openshell-credential-generation-window",
+        "cli",
+        "openshell",
+      ],
+      [
+        "openshell-credential-generation-window",
+        "openshell-credential-generation-window",
+        "gateway",
+        "openshell-gateway",
+      ],
+      [
+        "openshell-credential-generation-window",
+        "openshell-credential-generation-window",
+        "standaloneSandbox",
+        "openshell-sandbox",
+      ],
+    ].flatMap(([job, artifact, role, binary]) => [
+      [binary, job, artifact, "0.1.5", role],
+      [binary, job, artifact, "0.1.7", role],
+      [binary, job, artifact, "0.1.9", role],
+      [binary, job, artifact, "0.1.10", role],
+      [binary, job, artifact, "0.1.11", role],
+    ]),
+  )(
+    "rejects an altered %s binary in %s before writing %s provenance for OpenShell %s (%s)",
+    (binary, job, artifact, version, role) => {
       const directory = mkdtempSync(join(tmpdir(), "nemoclaw-mcp-provenance-"));
       try {
-        const fixture = prepareRuntimeFixture(directory, "0.1.3", job);
+        const fixture = prepareRuntimeFixture(directory, version, job);
         writeFileSync(join(fixture.bin, binary), "altered binary");
         const result = fixture.run();
         expect(result.status).not.toBe(0);
