@@ -33,6 +33,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -52,6 +53,11 @@ DEAD_AFTER_FAILS = int(os.environ.get("DEAD_AFTER_FAILS", "3"))
 # or infinitely-queued endpoint. 300 s covers the worst cold-start latency while
 # still bounding a truly stale session.
 PROBE_TIMEOUT = int(os.environ.get("PROBE_TIMEOUT", "300"))
+# A model that takes longer than this to answer a one-token probe is live but
+# unusable in chat (glm-5.3-flash: 293 s on 2026-12-14). It stays "live" in
+# liveness.json but isn't featured. A slow first probe is retried once so a
+# cold start doesn't drop a model.
+MAX_FEATURED_LATENCY_MS = float(os.environ.get("MAX_FEATURED_LATENCY_MS", "60000"))
 
 
 def log(msg: str) -> None:
@@ -137,7 +143,7 @@ def non_nvidia_model_ids(con: sqlite3.Connection) -> set[str]:
     configs = cfg("openai.api_configs", {})
     out = set()
     for i, url in enumerate(urls):
-        if "integrate.api.nvidia.com" in str(url):
+        if connection_kind(url):
             continue
         out.update((configs.get(str(i)) or {}).get("model_ids") or [])
     return out
@@ -289,6 +295,136 @@ def write_atomic(path: Path, data: dict) -> None:
     tmp.replace(path)
 
 
+PROXY_PORT = 3002
+
+
+def connection_kind(url) -> str:
+    # "nvidia" for a connection straight to NVIDIA's API, "proxy" for one
+    # through nvidia-proxy, "" for anything else (shim, LM Studio). Compare
+    # the parsed host and port, not substrings of the URL.
+    try:
+        parts = urlsplit(str(url))
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return ""
+    if host == "integrate.api.nvidia.com":
+        return "nvidia"
+    if port == PROXY_PORT:
+        return "proxy"
+    return ""
+
+
+def register_featured_models(featured: list[str]) -> int:
+    # The proxy lists only featured models, but Open WebUI shows a non-admin
+    # a model only if it has a model row they can read (an unregistered model
+    # is admin-only). Give each newly featured model a row so chad-tiers-apply
+    # --grants makes it public. A model already wrapped by an active preset
+    # gets a hidden row (meta.hidden) instead, so the picker shows the preset,
+    # not a twin. The row stays active: an inactive base row drops the model
+    # from Open WebUI's list and every preset on it fails "Model not found".
+    # Existing rows are never changed (an admin may have edited or hidden them).
+    if not featured or not WEBUI_DB.exists():
+        return 0
+    con = sqlite3.connect(str(WEBUI_DB), timeout=30)
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(model)")}
+        have = {r[0] for r in con.execute("SELECT id FROM model")}
+        wrapped = {r[0] for r in con.execute(
+            "SELECT DISTINCT base_model_id FROM model WHERE is_active = 1 "
+            "AND base_model_id IS NOT NULL AND base_model_id != id")}
+        owner = ""
+        if "user_id" in cols:
+            ucols = {r[1] for r in con.execute("PRAGMA table_info(user)")}
+            if {"role", "created_at"} <= ucols:
+                row = con.execute("SELECT id FROM user WHERE role = 'admin' ORDER BY created_at LIMIT 1").fetchone()
+                owner = row[0] if row else ""
+        added = 0
+        now = int(time.time())
+        for mid in featured:
+            if mid in have:
+                continue
+            row = {"id": mid, "base_model_id": None, "is_active": 1,
+                   "name": mid, "meta": json.dumps({"hidden": True} if mid in wrapped else {}),
+                   "params": "{}", "user_id": owner,
+                   "created_at": now, "updated_at": now}
+            row = {k: v for k, v in row.items() if k in cols}
+            con.execute(f"INSERT INTO model ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                        tuple(row.values()))
+            added += 1
+        con.commit()
+        return added
+    finally:
+        con.close()
+
+
+# Owned by chad-tiers-apply.py (chad-lite is every signup's default model).
+TIER_MODELS = {"chad", "chad-lite"}
+
+
+def sync_presets(featured: list[str], probed: set[str]) -> tuple[int, int]:
+    # A preset whose NVIDIA base was probed but isn't featured (slow, excluded,
+    # or gone) would still sit in the picker and fail every chat. Hide it, and
+    # mark the row so a later sweep can show it again once its base is featured.
+    # Rows an admin hid (no mark) are never re-enabled.
+    if not WEBUI_DB.exists():
+        return 0, 0
+    con = sqlite3.connect(str(WEBUI_DB), timeout=30)
+    try:
+        if "meta" not in {r[1] for r in con.execute("PRAGMA table_info(model)")}:
+            return 0, 0
+        feat, hidden, shown = set(featured), 0, 0
+        rows = con.execute(
+            "SELECT id, base_model_id, is_active, meta FROM model "
+            "WHERE base_model_id IS NOT NULL AND base_model_id != id").fetchall()
+        for mid, base, active, raw in rows:
+            if mid in TIER_MODELS:
+                continue
+            meta = json.loads(raw or "{}") or {}
+            if active and base in probed and base not in feat:
+                meta["liveness_hidden"] = True
+                con.execute("UPDATE model SET is_active = 0, meta = ?, "
+                            "updated_at = CAST(strftime('%s','now') AS INTEGER) WHERE id = ?",
+                            (json.dumps(meta), mid))
+                hidden += 1
+            elif not active and meta.get("liveness_hidden") and base in feat:
+                meta.pop("liveness_hidden")
+                con.execute("UPDATE model SET is_active = 1, meta = ?, "
+                            "updated_at = CAST(strftime('%s','now') AS INTEGER) WHERE id = ?",
+                            (json.dumps(meta), mid))
+                shown += 1
+        con.commit()
+        return hidden, shown
+    finally:
+        con.close()
+
+
+def connection_problems() -> list[str]:
+    # The featured list only reaches Open WebUI through nvidia-proxy. A saved
+    # connection that points straight at NVIDIA, or that pins a fixed model_ids
+    # list, silently bypasses it (2026-12-14: 51 of 62 pinned ids were gone).
+    if not WEBUI_DB.exists():
+        return []
+    con = sqlite3.connect(str(WEBUI_DB), timeout=30)
+    try:
+        def cfg(key, default):
+            row = con.execute("SELECT value FROM config WHERE key = ?", (key,)).fetchone()
+            return json.loads(row[0]) if row else default
+        urls = cfg("openai.api_base_urls", [])
+        configs = cfg("openai.api_configs", {})
+    finally:
+        con.close()
+    out = []
+    for i, url in enumerate(urls):
+        kind = connection_kind(url)
+        if kind == "nvidia":
+            out.append(f"connection {i} goes straight to NVIDIA, not nvidia-proxy (http://host.docker.internal:3002/v1)")
+        if kind:
+            pinned = (configs.get(str(i)) or {}).get("model_ids") or []
+            if pinned:
+                out.append(f"connection {i} pins {len(pinned)} model ids; clear them so the featured list shows")
+    return out
+
+
 def disable_dead_curated_models(dead_ids: set[str]) -> int:
     # Curated rows in webui.db.model reference NVIDIA IDs via base_model_id.
     # When a base goes dead, route is broken — flip is_active=0 so the picker
@@ -326,6 +462,8 @@ def main() -> None:
 
     for mid in models:
         verdict, detail, latency_ms, _code = probe(mid, api_key)
+        if verdict == "live" and latency_ms > MAX_FEATURED_LATENCY_MS:
+            verdict, detail, latency_ms, _code = probe(mid, api_key)
         prev_entry = prev.get(mid, {})
         if verdict == "live":
             status = "live"
@@ -357,7 +495,10 @@ def main() -> None:
 
     curation = load_curation()
     live_ids = [mid for mid, m in new_state.items() if m["status"] == "live"]
-    featured = compute_featured(live_ids, curation)
+    slow = sorted(mid for mid in live_ids if new_state[mid]["latency_ms"] > MAX_FEATURED_LATENCY_MS)
+    if slow:
+        log(f"not featured, slower than {MAX_FEATURED_LATENCY_MS / 1000:.0f} s: {', '.join(slow)}")
+    featured = compute_featured([mid for mid in live_ids if mid not in slow], curation)
     log(f"curation: {len(featured)} featured from {len(live_ids)} live "
         f"(per_provider_limit={curation.get('per_provider_limit')}, "
         f"excludes={len(curation.get('exclude') or [])})")
@@ -383,6 +524,15 @@ def main() -> None:
     disabled = disable_dead_curated_models(dead_ids)
     if disabled:
         log(f"disabled {disabled} curated rows (dead across 2 consecutive sweeps)")
+
+    hidden, shown = sync_presets(featured, set(new_state))
+    if hidden or shown:
+        log(f"presets: hid {hidden} whose model isn't featured, showed {shown} again")
+    added = register_featured_models(featured)
+    if added:
+        log(f"registered {added} newly featured models")
+    for problem in connection_problems():
+        log(f"WARNING: {problem}")
 
     # Newly curated rows need a public grant or non-admins can't see them
     # (BYPASS_MODEL_ACCESS_CONTROL=False). Never let this fail the sweep.

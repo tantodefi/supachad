@@ -82,6 +82,49 @@ class Tiers:
         if not self.check:
             self.con.execute(sql, args)
 
+    def base_rows(self, owner: str) -> None:
+        # Open WebUI checks read access at every hop of a preset's base_model_id
+        # chain, and treats a base with no model row as admin-only. So a public
+        # preset on an unregistered NVIDIA base answers "Model not found" for
+        # every non-admin (Chad Lite and the curated presets, 2026-12-14). Register
+        # each such base as a row: grants() below makes it public like every
+        # other row. The row must stay active: chat_completion answers "Model not
+        # found" when a preset's base is missing from the live model list, and an
+        # inactive base-override row removes it (2026-12-15). meta.hidden keeps
+        # the raw model out of the picker while presets still route to it.
+        cols = {r[1] for r in self.con.execute("PRAGMA table_info(model)")}
+        have = {r[0]: (r[1], r[2]) for r in self.con.execute("SELECT id, is_active, meta FROM model")}
+        bases = {r[0] for r in self.con.execute(
+            "SELECT DISTINCT base_model_id FROM model WHERE is_active = 1 "
+            "AND base_model_id IS NOT NULL AND base_model_id != '' AND base_model_id != id")}
+        for base in sorted(bases - {AGENT}):
+            if base in have:
+                active, raw = have[base]
+                if active:
+                    continue
+                meta = json.loads(raw or "{}") or {}
+                meta["hidden"] = True
+                self.change(f"activate hidden base model {base}",
+                            "UPDATE model SET is_active=1, meta=?, updated_at=? WHERE id=?",
+                            (json.dumps(meta), now(), base))
+                continue
+            row = {"id": base, "base_model_id": None, "is_active": 1, "meta": json.dumps({"hidden": True}),
+                   "params": "{}", "updated_at": now(), "created_at": now(), "user_id": owner, "name": base}
+            row = {k: v for k, v in row.items() if k in cols}
+            self.change(f"register hidden base model {base}",
+                        f"INSERT INTO model ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                        tuple(row.values()))
+
+    def self_bases(self) -> None:
+        # A row whose base_model_id is its own id is skipped when Open WebUI
+        # builds its model list (the id already exists as a base model), so its
+        # access grants never apply and non-admins can't see it. That hid
+        # "chad" from every operator but the admin. An override of a base model
+        # has base_model_id NULL.
+        for (mid,) in self.con.execute("SELECT id FROM model WHERE is_active = 1 AND base_model_id = id").fetchall():
+            self.change(f"{mid} base -> none (override of the {mid} base model)",
+                        "UPDATE model SET base_model_id=NULL, updated_at=? WHERE id=?", (now(), mid))
+
     def grants(self, op_ids: list[str]) -> None:
         rows = self.con.execute(
             "SELECT resource_id, principal_type, principal_id FROM access_grant "
@@ -179,11 +222,17 @@ def main() -> int:
     marks = ",".join("?" for _ in emails)
     op_ids = [r[0] for r in con.execute(f"SELECT id FROM user WHERE lower(email) IN ({marks})", emails)]
     t = Tiers(con, check)
-    t.grants(op_ids)
+    user_cols = {r[1] for r in con.execute("PRAGMA table_info(user)")}
+    admin = con.execute("SELECT id FROM user WHERE role = 'admin' ORDER BY created_at LIMIT 1").fetchone() \
+        if {"role", "created_at"} <= user_cols else None
     if not grants_only:
         t.model(AGENT, memory=False)
         t.model(LITE, active=1, memory=True, system=LITE_SYSTEM, description=LITE_DESCRIPTION,
                 base=LITE_BASE, custom_params=LITE_CUSTOM_PARAMS)
+    t.self_bases()
+    t.base_rows(admin[0] if admin else (op_ids[0] if op_ids else ""))
+    t.grants(op_ids)
+    if not grants_only:
         t.config("ui.default_models", LITE)
         t.config("ui.default_pinned_models", LITE)
         t.config("memories.background_review.enable", True)

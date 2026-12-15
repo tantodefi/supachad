@@ -42,6 +42,11 @@ services:
       # plain Cf-Access email header, which any container could send.
       WEBUI_AUTH_TRUSTED_EMAIL_HEADER: "${GUARD_EMAIL_HEADER:?GUARD_EMAIL_HEADER is required (access-guard)}"
       WEBUI_AUTH_TRUSTED_NAME_HEADER: "${GUARD_EMAIL_HEADER}"
+      # With header sign-in, Open WebUI's sign-in page signs the user straight
+      # back in while the Cloudflare Access cookie lives, so "Sign Out" did
+      # nothing (2026-12-15). Send sign-out on to Access's logout, which the
+      # Cloudflare edge answers and which ends the Access session too.
+      WEBUI_AUTH_SIGNOUT_REDIRECT_URL: "${WEBUI_AUTH_SIGNOUT_REDIRECT_URL:-/cdn-cgi/access/logout}"
       DEFAULT_USER_ROLE: "user"
       # False: model visibility follows access grants — chad only for the operators,
       # everything else public (scripts/openwebui/chad-tiers-apply.py keeps them in sync).

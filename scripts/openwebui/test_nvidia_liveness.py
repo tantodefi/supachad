@@ -84,6 +84,55 @@ class Database(unittest.TestCase):
         con.close()
         self.assertEqual(active, {"chad", "local"})
 
+    def test_featured_models_get_rows_and_wrapped_ones_stay_hidden(self):
+        # nvidia/a is wrapped by the active preset m1; nvidia/new is not; m2 already exists
+        con = sqlite3.connect(nl.WEBUI_DB)
+        con.execute("ALTER TABLE model ADD COLUMN meta TEXT")
+        con.commit()
+        con.close()
+        self.assertEqual(nl.register_featured_models(["nvidia/a", "nvidia/new", "m2"]), 2)
+        con = sqlite3.connect(nl.WEBUI_DB)
+        rows = {r[0]: (r[1], json.loads(r[2])) for r in
+                con.execute("SELECT id, is_active, meta FROM model WHERE base_model_id IS NULL")}
+        m2 = con.execute("SELECT base_model_id, is_active FROM model WHERE id = 'm2'").fetchone()
+        con.close()
+        # Both stay active (an inactive base breaks its presets); the wrapped one is hidden.
+        self.assertEqual(rows, {"nvidia/a": (1, {"hidden": True}), "nvidia/new": (1, {})})
+        self.assertEqual(m2, ("nvidia/b", 0))
+        self.assertEqual(nl.register_featured_models(["nvidia/a", "nvidia/new"]), 0)
+
+    def test_a_direct_or_pinned_nvidia_connection_is_reported(self):
+        problems = nl.connection_problems()
+        self.assertEqual(len(problems), 2)
+        self.assertIn("straight to NVIDIA", problems[0])
+        self.assertIn("pins 1 model ids", problems[1])
+        con = sqlite3.connect(nl.WEBUI_DB)
+        con.execute("UPDATE config SET value = ? WHERE key = 'openai.api_base_urls'",
+                    (json.dumps(["http://host.docker.internal:3002/v1", "http://host.docker.internal:1234/v1"]),))
+        con.execute("UPDATE config SET value = ? WHERE key = 'openai.api_configs'",
+                    (json.dumps({"0": {"model_ids": []}, "1": {"model_ids": ["nvidia/nano-local"]}}),))
+        con.commit()
+        con.close()
+        self.assertEqual(nl.connection_problems(), [])
+        # the proxy connection counts as NVIDIA, LM Studio's ids stay excluded from probes
+        self.assertEqual(nl.curated_base_ids(), {"nvidia/a"})
+
+    def test_presets_of_unfeatured_models_hide_and_come_back(self):
+        con = sqlite3.connect(nl.WEBUI_DB)
+        con.execute("ALTER TABLE model ADD COLUMN meta TEXT")
+        con.execute("INSERT INTO model VALUES ('admin-off', 'nvidia/a', 0, 0, '{}')")
+        con.execute("INSERT INTO model VALUES ('chad-lite', 'nvidia/a', 1, 0, '{}')")
+        con.commit()
+        con.close()
+        state = lambda: dict(sqlite3.connect(nl.WEBUI_DB).execute("SELECT id, is_active FROM model").fetchall())
+        # nvidia/a probed but not featured: m1 hides; chad and LM Studio's model weren't probed
+        self.assertEqual(nl.sync_presets([], {"nvidia/a", "nvidia/b"}), (1, 0))
+        self.assertEqual(state(), {"m1": 0, "m2": 0, "chad": 1, "local": 1, "admin-off": 0, "chad-lite": 1})
+        # featured again: only the row the sweep hid comes back, not the one an admin turned off
+        self.assertEqual(nl.sync_presets(["nvidia/a"], {"nvidia/a"}), (0, 1))
+        self.assertEqual(state()["m1"], 1)
+        self.assertEqual(state()["admin-off"], 0)
+
 
 class State(unittest.TestCase):
     def test_corrupt_state_file_starts_fresh_and_writes_round_trip(self):
