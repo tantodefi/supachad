@@ -111,6 +111,22 @@ class Database(unittest.TestCase):
         # the proxy connection counts as NVIDIA, LM Studio's ids stay excluded from probes
         self.assertEqual(nl.curated_base_ids(), {"nvidia/a"})
 
+    def test_presets_of_unfeatured_models_hide_and_come_back(self):
+        con = sqlite3.connect(nl.WEBUI_DB)
+        con.execute("ALTER TABLE model ADD COLUMN meta TEXT")
+        con.execute("INSERT INTO model VALUES ('admin-off', 'nvidia/a', 0, 0, '{}')")
+        con.execute("INSERT INTO model VALUES ('chad-lite', 'nvidia/a', 1, 0, '{}')")
+        con.commit()
+        con.close()
+        state = lambda: dict(sqlite3.connect(nl.WEBUI_DB).execute("SELECT id, is_active FROM model").fetchall())
+        # nvidia/a probed but not featured: m1 hides; chad and LM Studio's model weren't probed
+        self.assertEqual(nl.sync_presets([], {"nvidia/a", "nvidia/b"}), (1, 0))
+        self.assertEqual(state(), {"m1": 0, "m2": 0, "chad": 1, "local": 1, "admin-off": 0, "chad-lite": 1})
+        # featured again: only the row the sweep hid comes back, not the one an admin turned off
+        self.assertEqual(nl.sync_presets(["nvidia/a"], {"nvidia/a"}), (0, 1))
+        self.assertEqual(state()["m1"], 1)
+        self.assertEqual(state()["admin-off"], 0)
+
 
 class State(unittest.TestCase):
     def test_corrupt_state_file_starts_fresh_and_writes_round_trip(self):

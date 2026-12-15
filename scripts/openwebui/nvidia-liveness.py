@@ -52,6 +52,11 @@ DEAD_AFTER_FAILS = int(os.environ.get("DEAD_AFTER_FAILS", "3"))
 # or infinitely-queued endpoint. 300 s covers the worst cold-start latency while
 # still bounding a truly stale session.
 PROBE_TIMEOUT = int(os.environ.get("PROBE_TIMEOUT", "300"))
+# A model that takes longer than this to answer a one-token probe is live but
+# unusable in chat (glm-5.3-flash: 293 s on 2026-12-14). It stays "live" in
+# liveness.json but isn't featured. A slow first probe is retried once so a
+# cold start doesn't drop a model.
+MAX_FEATURED_LATENCY_MS = float(os.environ.get("MAX_FEATURED_LATENCY_MS", "60000"))
 
 
 def log(msg: str) -> None:
@@ -332,6 +337,47 @@ def register_featured_models(featured: list[str]) -> int:
         con.close()
 
 
+# Owned by chad-tiers-apply.py (chad-lite is every signup's default model).
+TIER_MODELS = {"chad", "chad-lite"}
+
+
+def sync_presets(featured: list[str], probed: set[str]) -> tuple[int, int]:
+    # A preset whose NVIDIA base was probed but isn't featured (slow, excluded,
+    # or gone) would still sit in the picker and fail every chat. Hide it, and
+    # mark the row so a later sweep can show it again once its base is featured.
+    # Rows an admin hid (no mark) are never re-enabled.
+    if not WEBUI_DB.exists():
+        return 0, 0
+    con = sqlite3.connect(str(WEBUI_DB), timeout=30)
+    try:
+        if "meta" not in {r[1] for r in con.execute("PRAGMA table_info(model)")}:
+            return 0, 0
+        feat, hidden, shown = set(featured), 0, 0
+        rows = con.execute(
+            "SELECT id, base_model_id, is_active, meta FROM model "
+            "WHERE base_model_id IS NOT NULL AND base_model_id != id").fetchall()
+        for mid, base, active, raw in rows:
+            if mid in TIER_MODELS:
+                continue
+            meta = json.loads(raw or "{}") or {}
+            if active and base in probed and base not in feat:
+                meta["liveness_hidden"] = True
+                con.execute("UPDATE model SET is_active = 0, meta = ?, "
+                            "updated_at = CAST(strftime('%s','now') AS INTEGER) WHERE id = ?",
+                            (json.dumps(meta), mid))
+                hidden += 1
+            elif not active and meta.get("liveness_hidden") and base in feat:
+                meta.pop("liveness_hidden")
+                con.execute("UPDATE model SET is_active = 1, meta = ?, "
+                            "updated_at = CAST(strftime('%s','now') AS INTEGER) WHERE id = ?",
+                            (json.dumps(meta), mid))
+                shown += 1
+        con.commit()
+        return hidden, shown
+    finally:
+        con.close()
+
+
 def connection_problems() -> list[str]:
     # The featured list only reaches Open WebUI through nvidia-proxy. A saved
     # connection that points straight at NVIDIA, or that pins a fixed model_ids
@@ -396,6 +442,8 @@ def main() -> None:
 
     for mid in models:
         verdict, detail, latency_ms, _code = probe(mid, api_key)
+        if verdict == "live" and latency_ms > MAX_FEATURED_LATENCY_MS:
+            verdict, detail, latency_ms, _code = probe(mid, api_key)
         prev_entry = prev.get(mid, {})
         if verdict == "live":
             status = "live"
@@ -427,7 +475,10 @@ def main() -> None:
 
     curation = load_curation()
     live_ids = [mid for mid, m in new_state.items() if m["status"] == "live"]
-    featured = compute_featured(live_ids, curation)
+    slow = sorted(mid for mid in live_ids if new_state[mid]["latency_ms"] > MAX_FEATURED_LATENCY_MS)
+    if slow:
+        log(f"not featured, slower than {MAX_FEATURED_LATENCY_MS / 1000:.0f} s: {', '.join(slow)}")
+    featured = compute_featured([mid for mid in live_ids if mid not in slow], curation)
     log(f"curation: {len(featured)} featured from {len(live_ids)} live "
         f"(per_provider_limit={curation.get('per_provider_limit')}, "
         f"excludes={len(curation.get('exclude') or [])})")
@@ -454,6 +505,9 @@ def main() -> None:
     if disabled:
         log(f"disabled {disabled} curated rows (dead across 2 consecutive sweeps)")
 
+    hidden, shown = sync_presets(featured, set(new_state))
+    if hidden or shown:
+        log(f"presets: hid {hidden} whose model isn't featured, showed {shown} again")
     added = register_featured_models(featured)
     if added:
         log(f"registered {added} newly featured models")
