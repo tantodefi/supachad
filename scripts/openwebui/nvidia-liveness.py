@@ -137,7 +137,7 @@ def non_nvidia_model_ids(con: sqlite3.Connection) -> set[str]:
     configs = cfg("openai.api_configs", {})
     out = set()
     for i, url in enumerate(urls):
-        if "integrate.api.nvidia.com" in str(url):
+        if "integrate.api.nvidia.com" in str(url) or PROXY_MARK in str(url):
             continue
         out.update((configs.get(str(i)) or {}).get("model_ids") or [])
     return out
@@ -289,6 +289,76 @@ def write_atomic(path: Path, data: dict) -> None:
     tmp.replace(path)
 
 
+PROXY_MARK = ":3002"
+
+
+def register_featured_models(featured: list[str]) -> int:
+    # The proxy lists only featured models, but Open WebUI shows a non-admin
+    # a model only if it has a model row they can read (an unregistered model
+    # is admin-only). Give each newly featured model a row so chad-tiers-apply
+    # --grants makes it public. A model already wrapped by an active preset
+    # gets a hidden row instead, so the picker shows the preset, not a twin.
+    # Existing rows are never changed (an admin may have edited or hidden them).
+    if not featured or not WEBUI_DB.exists():
+        return 0
+    con = sqlite3.connect(str(WEBUI_DB), timeout=30)
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(model)")}
+        have = {r[0] for r in con.execute("SELECT id FROM model")}
+        wrapped = {r[0] for r in con.execute(
+            "SELECT DISTINCT base_model_id FROM model WHERE is_active = 1 "
+            "AND base_model_id IS NOT NULL AND base_model_id != id")}
+        owner = ""
+        if "user_id" in cols:
+            ucols = {r[1] for r in con.execute("PRAGMA table_info(user)")}
+            if {"role", "created_at"} <= ucols:
+                row = con.execute("SELECT id FROM user WHERE role = 'admin' ORDER BY created_at LIMIT 1").fetchone()
+                owner = row[0] if row else ""
+        added = 0
+        now = int(time.time())
+        for mid in featured:
+            if mid in have:
+                continue
+            row = {"id": mid, "base_model_id": None, "is_active": 0 if mid in wrapped else 1,
+                   "name": mid, "meta": "{}", "params": "{}", "user_id": owner,
+                   "created_at": now, "updated_at": now}
+            row = {k: v for k, v in row.items() if k in cols}
+            con.execute(f"INSERT INTO model ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                        tuple(row.values()))
+            added += 1
+        con.commit()
+        return added
+    finally:
+        con.close()
+
+
+def connection_problems() -> list[str]:
+    # The featured list only reaches Open WebUI through nvidia-proxy. A saved
+    # connection that points straight at NVIDIA, or that pins a fixed model_ids
+    # list, silently bypasses it (2026-12-14: 51 of 62 pinned ids were gone).
+    if not WEBUI_DB.exists():
+        return []
+    con = sqlite3.connect(str(WEBUI_DB), timeout=30)
+    try:
+        def cfg(key, default):
+            row = con.execute("SELECT value FROM config WHERE key = ?", (key,)).fetchone()
+            return json.loads(row[0]) if row else default
+        urls = cfg("openai.api_base_urls", [])
+        configs = cfg("openai.api_configs", {})
+    finally:
+        con.close()
+    out = []
+    for i, url in enumerate(urls):
+        url = str(url)
+        if "integrate.api.nvidia.com" in url:
+            out.append(f"connection {i} goes straight to NVIDIA, not nvidia-proxy (http://host.docker.internal:3002/v1)")
+        if "integrate.api.nvidia.com" in url or PROXY_MARK in url:
+            pinned = (configs.get(str(i)) or {}).get("model_ids") or []
+            if pinned:
+                out.append(f"connection {i} pins {len(pinned)} model ids; clear them so the featured list shows")
+    return out
+
+
 def disable_dead_curated_models(dead_ids: set[str]) -> int:
     # Curated rows in webui.db.model reference NVIDIA IDs via base_model_id.
     # When a base goes dead, route is broken — flip is_active=0 so the picker
@@ -383,6 +453,12 @@ def main() -> None:
     disabled = disable_dead_curated_models(dead_ids)
     if disabled:
         log(f"disabled {disabled} curated rows (dead across 2 consecutive sweeps)")
+
+    added = register_featured_models(featured)
+    if added:
+        log(f"registered {added} newly featured models")
+    for problem in connection_problems():
+        log(f"WARNING: {problem}")
 
     # Newly curated rows need a public grant or non-admins can't see them
     # (BYPASS_MODEL_ACCESS_CONTROL=False). Never let this fail the sweep.
