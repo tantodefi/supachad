@@ -82,7 +82,10 @@ class Tiers(unittest.TestCase):
         # Open WebUI denies a preset to non-admins when its base has no model row
         # (has_base_model_access): Chad Lite answered "Model not found" for TJ.
         self.assertEqual(self.run_script("--grants").returncode, 0)
-        self.assertEqual(self.q("SELECT base_model_id, is_active FROM model WHERE id='x/y'"), [(None, 0)])
+        # The row stays active (an inactive base drops out of Open WebUI's model
+        # list and the preset fails "Model not found") but hidden from the picker.
+        self.assertEqual(self.q("SELECT base_model_id, is_active, meta FROM model WHERE id='x/y'"),
+                         [(None, 1, '{"hidden": true}')])
         self.assertIn(("x/y", "*"), self.grants())
         # a disabled preset's base ("old") is left alone, and chad never gets a public base row
         self.assertEqual(self.q("SELECT id FROM model WHERE id IN ('old', 'chad') ORDER BY id"), [("chad",)])
@@ -95,6 +98,24 @@ class Tiers(unittest.TestCase):
         con.close()
         self.run_script()
         self.assertEqual(self.q("SELECT is_active, meta, updated_at FROM model WHERE id='x/y'"), [(1, '{"keep": 1}', 5)])
+
+    def test_an_inactive_base_row_of_an_active_preset_is_reactivated_hidden(self):
+        # 2026-12-15: base rows registered inactive made every preset fail "Model not found".
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO model VALUES ('x/y', NULL, 0, '{\"keep\": 1}', '{}', 5)")
+        con.commit()
+        con.close()
+        self.assertEqual(self.run_script("--grants").returncode, 0)
+        row = self.q("SELECT is_active, meta FROM model WHERE id='x/y'")[0]
+        self.assertEqual((row[0], json.loads(row[1])), (1, {"keep": 1, "hidden": True}))
+        self.assertIn("changes=0", self.run_script("--grants").stdout)
+
+    def test_a_model_based_on_itself_becomes_an_override(self):
+        # Open WebUI skips a row whose base is its own id, so chad's operator
+        # grants never applied and non-admins could not see chad.
+        self.assertEqual(self.run_script("--grants").returncode, 0)
+        self.assertEqual(self.q("SELECT base_model_id, is_active FROM model WHERE id='chad'"), [(None, 1)])
+        self.assertIn(("chad", "u-op"), self.grants())
 
     def test_an_empty_allowlist_is_refused(self):
         self.creds.write_text("{}")

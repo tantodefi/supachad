@@ -302,7 +302,9 @@ def register_featured_models(featured: list[str]) -> int:
     # a model only if it has a model row they can read (an unregistered model
     # is admin-only). Give each newly featured model a row so chad-tiers-apply
     # --grants makes it public. A model already wrapped by an active preset
-    # gets a hidden row instead, so the picker shows the preset, not a twin.
+    # gets a hidden row (meta.hidden) instead, so the picker shows the preset,
+    # not a twin. The row stays active: an inactive base row drops the model
+    # from Open WebUI's list and every preset on it fails "Model not found".
     # Existing rows are never changed (an admin may have edited or hidden them).
     if not featured or not WEBUI_DB.exists():
         return 0
@@ -324,8 +326,9 @@ def register_featured_models(featured: list[str]) -> int:
         for mid in featured:
             if mid in have:
                 continue
-            row = {"id": mid, "base_model_id": None, "is_active": 0 if mid in wrapped else 1,
-                   "name": mid, "meta": "{}", "params": "{}", "user_id": owner,
+            row = {"id": mid, "base_model_id": None, "is_active": 1,
+                   "name": mid, "meta": json.dumps({"hidden": True} if mid in wrapped else {}),
+                   "params": "{}", "user_id": owner,
                    "created_at": now, "updated_at": now}
             row = {k: v for k, v in row.items() if k in cols}
             con.execute(f"INSERT INTO model ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",

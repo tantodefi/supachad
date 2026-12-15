@@ -86,12 +86,18 @@ class Database(unittest.TestCase):
 
     def test_featured_models_get_rows_and_wrapped_ones_stay_hidden(self):
         # nvidia/a is wrapped by the active preset m1; nvidia/new is not; m2 already exists
+        con = sqlite3.connect(nl.WEBUI_DB)
+        con.execute("ALTER TABLE model ADD COLUMN meta TEXT")
+        con.commit()
+        con.close()
         self.assertEqual(nl.register_featured_models(["nvidia/a", "nvidia/new", "m2"]), 2)
         con = sqlite3.connect(nl.WEBUI_DB)
-        rows = dict(con.execute("SELECT id, is_active FROM model WHERE base_model_id IS NULL").fetchall())
+        rows = {r[0]: (r[1], json.loads(r[2])) for r in
+                con.execute("SELECT id, is_active, meta FROM model WHERE base_model_id IS NULL")}
         m2 = con.execute("SELECT base_model_id, is_active FROM model WHERE id = 'm2'").fetchone()
         con.close()
-        self.assertEqual(rows, {"nvidia/a": 0, "nvidia/new": 1})
+        # Both stay active (an inactive base breaks its presets); the wrapped one is hidden.
+        self.assertEqual(rows, {"nvidia/a": (1, {"hidden": True}), "nvidia/new": (1, {})})
         self.assertEqual(m2, ("nvidia/b", 0))
         self.assertEqual(nl.register_featured_models(["nvidia/a", "nvidia/new"]), 0)
 
