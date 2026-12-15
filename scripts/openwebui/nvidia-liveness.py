@@ -33,6 +33,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -142,7 +143,7 @@ def non_nvidia_model_ids(con: sqlite3.Connection) -> set[str]:
     configs = cfg("openai.api_configs", {})
     out = set()
     for i, url in enumerate(urls):
-        if "integrate.api.nvidia.com" in str(url) or PROXY_MARK in str(url):
+        if connection_kind(url):
             continue
         out.update((configs.get(str(i)) or {}).get("model_ids") or [])
     return out
@@ -294,7 +295,23 @@ def write_atomic(path: Path, data: dict) -> None:
     tmp.replace(path)
 
 
-PROXY_MARK = ":3002"
+PROXY_PORT = 3002
+
+
+def connection_kind(url) -> str:
+    # "nvidia" for a connection straight to NVIDIA's API, "proxy" for one
+    # through nvidia-proxy, "" for anything else (shim, LM Studio). Compare
+    # the parsed host and port, not substrings of the URL.
+    try:
+        parts = urlsplit(str(url))
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return ""
+    if host == "integrate.api.nvidia.com":
+        return "nvidia"
+    if port == PROXY_PORT:
+        return "proxy"
+    return ""
 
 
 def register_featured_models(featured: list[str]) -> int:
@@ -398,10 +415,10 @@ def connection_problems() -> list[str]:
         con.close()
     out = []
     for i, url in enumerate(urls):
-        url = str(url)
-        if "integrate.api.nvidia.com" in url:
+        kind = connection_kind(url)
+        if kind == "nvidia":
             out.append(f"connection {i} goes straight to NVIDIA, not nvidia-proxy (http://host.docker.internal:3002/v1)")
-        if "integrate.api.nvidia.com" in url or PROXY_MARK in url:
+        if kind:
             pinned = (configs.get(str(i)) or {}).get("model_ids") or []
             if pinned:
                 out.append(f"connection {i} pins {len(pinned)} model ids; clear them so the featured list shows")
