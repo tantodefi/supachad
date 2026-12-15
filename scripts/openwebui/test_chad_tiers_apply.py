@@ -56,7 +56,8 @@ class Tiers(unittest.TestCase):
     def test_apply_makes_chad_operator_only_and_everything_else_public(self):
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.grants(), {("chad", "u-op"), ("chad-lite", "*"), ("open-model", "*")})
+        self.assertEqual(self.grants(), {("chad", "u-op"), ("chad-lite", "*"), ("open-model", "*"),
+                                         ("x/y", "*"), ("nvidia/nemotron-3.5-lightning-30b-a3b", "*")})
         self.assertFalse(json.loads(self.q("SELECT meta FROM model WHERE id='chad'")[0][0])["capabilities"]["memory"])
         self.assertEqual(self.q("SELECT is_active FROM model WHERE id='chad-lite'"), [(1,)])
         conns = json.loads(self.q("SELECT value FROM config WHERE key='terminal_server.connections'")[0][0])
@@ -76,6 +77,24 @@ class Tiers(unittest.TestCase):
         self.assertEqual(self.run_script("--grants").returncode, 0)
         self.assertEqual(self.q("SELECT is_active FROM model WHERE id='chad-lite'"), [(0,)])
         self.assertNotIn(("chad", "*"), self.grants())
+
+    def test_unregistered_preset_bases_become_hidden_public_rows(self):
+        # Open WebUI denies a preset to non-admins when its base has no model row
+        # (has_base_model_access): Chad Lite answered "Model not found" for TJ.
+        self.assertEqual(self.run_script("--grants").returncode, 0)
+        self.assertEqual(self.q("SELECT base_model_id, is_active FROM model WHERE id='x/y'"), [(None, 0)])
+        self.assertIn(("x/y", "*"), self.grants())
+        # a disabled preset's base ("old") is left alone, and chad never gets a public base row
+        self.assertEqual(self.q("SELECT id FROM model WHERE id IN ('old', 'chad') ORDER BY id"), [("chad",)])
+        self.assertNotIn(("chad", "*"), self.grants())
+
+    def test_an_existing_base_row_is_left_alone(self):
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO model VALUES ('x/y', NULL, 1, '{\"keep\": 1}', '{}', 5)")
+        con.commit()
+        con.close()
+        self.run_script()
+        self.assertEqual(self.q("SELECT is_active, meta, updated_at FROM model WHERE id='x/y'"), [(1, '{"keep": 1}', 5)])
 
     def test_an_empty_allowlist_is_refused(self):
         self.creds.write_text("{}")

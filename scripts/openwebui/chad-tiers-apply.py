@@ -82,6 +82,27 @@ class Tiers:
         if not self.check:
             self.con.execute(sql, args)
 
+    def base_rows(self, owner: str) -> None:
+        # Open WebUI checks read access at every hop of a preset's base_model_id
+        # chain, and treats a base with no model row as admin-only. So a public
+        # preset on an unregistered NVIDIA base answers "Model not found" for
+        # every non-admin (Chad Lite and the curated presets, 2026-12-14). Register
+        # each such base as a hidden row (is_active=0): grants() below makes it
+        # public like every other row; a hidden base-override row drops the raw
+        # model from the picker without changing how presets route to it.
+        cols = {r[1] for r in self.con.execute("PRAGMA table_info(model)")}
+        have = {r[0] for r in self.con.execute("SELECT id FROM model")}
+        bases = {r[0] for r in self.con.execute(
+            "SELECT DISTINCT base_model_id FROM model WHERE is_active = 1 "
+            "AND base_model_id IS NOT NULL AND base_model_id != '' AND base_model_id != id")}
+        for base in sorted(bases - have - {AGENT}):
+            row = {"id": base, "base_model_id": None, "is_active": 0, "meta": "{}", "params": "{}",
+                   "updated_at": now(), "created_at": now(), "user_id": owner, "name": base}
+            row = {k: v for k, v in row.items() if k in cols}
+            self.change(f"register hidden base model {base}",
+                        f"INSERT INTO model ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                        tuple(row.values()))
+
     def grants(self, op_ids: list[str]) -> None:
         rows = self.con.execute(
             "SELECT resource_id, principal_type, principal_id FROM access_grant "
@@ -179,11 +200,16 @@ def main() -> int:
     marks = ",".join("?" for _ in emails)
     op_ids = [r[0] for r in con.execute(f"SELECT id FROM user WHERE lower(email) IN ({marks})", emails)]
     t = Tiers(con, check)
-    t.grants(op_ids)
+    user_cols = {r[1] for r in con.execute("PRAGMA table_info(user)")}
+    admin = con.execute("SELECT id FROM user WHERE role = 'admin' ORDER BY created_at LIMIT 1").fetchone() \
+        if {"role", "created_at"} <= user_cols else None
     if not grants_only:
         t.model(AGENT, memory=False)
         t.model(LITE, active=1, memory=True, system=LITE_SYSTEM, description=LITE_DESCRIPTION,
                 base=LITE_BASE, custom_params=LITE_CUSTOM_PARAMS)
+    t.base_rows(admin[0] if admin else (op_ids[0] if op_ids else ""))
+    t.grants(op_ids)
+    if not grants_only:
         t.config("ui.default_models", LITE)
         t.config("ui.default_pinned_models", LITE)
         t.config("memories.background_review.enable", True)
