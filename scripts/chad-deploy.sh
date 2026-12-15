@@ -153,17 +153,32 @@ md5_local() {
   fi
 }
 
+# Each pod/container probe prints "<md5> <octal-mode>" (or "ABSENT ABSENT").
+# Mode is part of the comparison: a restore or copy that drops the executable
+# bit leaves the content identical, and an md5-only check called that "in sync"
+# while every exec of the file failed (e.g. the webui MCP server, Dec 2026).
+remote_stat_cmd() {
+  printf '%s' "if [ -f '$1' ]; then printf '%s %s\\n' \"\$(md5sum '$1' | cut -d' ' -f1)\" \"\$(stat -c %a '$1')\"; else echo 'ABSENT ABSENT'; fi"
+}
+
+# Normalize a manifest mode (e.g. 0755) to stat's form (755).
+norm_mode() {
+  local m="${1#0}"
+  printf '%s' "${m:-0}"
+}
+
 md5_pod_kubectl() {
   [ -n "$SANDBOX_POD" ] || {
     echo "MISSING-POD"
     return
   }
   docker exec "$DOCKER_HOST" kubectl exec -n "$K8S_NS" "$SANDBOX_POD" -- \
-    sh -c "md5sum '$1' 2>/dev/null || echo 'ABSENT  ABSENT'" </dev/null 2>/dev/null | awk '{print $1}'
+    sh -c "$(remote_stat_cmd "$1")" </dev/null 2>/dev/null
 }
 
 md5_pod_ssh() {
-  ssh -n "$REMOTE_HOST" "md5sum '$1' 2>/dev/null || echo 'ABSENT  ABSENT'" 2>/dev/null | awk '{print $1}'
+  # shellcheck disable=SC2029  # intentional client-side expansion of the path
+  ssh -n "$REMOTE_HOST" "$(remote_stat_cmd "$1")" 2>/dev/null
 }
 
 # ── Push helpers ───────────────────────────────────────────────────────
@@ -216,7 +231,7 @@ md5_container() {
     return
   }
   docker exec "$SANDBOX_CONTAINER" \
-    sh -c "md5sum '$1' 2>/dev/null || echo 'ABSENT  ABSENT'" </dev/null 2>/dev/null | awk '{print $1}'
+    sh -c "$(remote_stat_cmd "$1")" </dev/null 2>/dev/null
 }
 
 # Push via docker cp (daemon-level, bypasses the sandbox landlock) to a /tmp
@@ -285,9 +300,9 @@ while IFS=$'\t' read -r SRC DST MODE_FLAG VIA; do
   [ -n "$DEPLOY_VIA_OVERRIDE" ] && VIA="$DEPLOY_VIA_OVERRIDE"
 
   case "$VIA" in
-    kubectl) pod_md5="$(md5_pod_kubectl "$DST")" ;;
-    ssh) pod_md5="$(md5_pod_ssh "$DST")" ;;
-    container) pod_md5="$(md5_container "$DST")" ;;
+    kubectl) pod_stat="$(md5_pod_kubectl "$DST")" ;;
+    ssh) pod_stat="$(md5_pod_ssh "$DST")" ;;
+    container) pod_stat="$(md5_container "$DST")" ;;
     *)
       err "unknown via='$VIA' for $SRC"
       FAIL_COUNT=$((FAIL_COUNT + 1))
@@ -295,8 +310,18 @@ while IFS=$'\t' read -r SRC DST MODE_FLAG VIA; do
       ;;
   esac
 
+  pod_md5="${pod_stat%% *}"
+  pod_mode=""
+  [ "$pod_stat" != "$pod_md5" ] && pod_mode="${pod_stat#* }"
+  want_mode="$(norm_mode "$MODE_FLAG")"
+
   matched=0
-  if [ "$pod_md5" = "$local_md5" ] && [ -n "$pod_md5" ]; then
+  mode_only=0
+  if [ "$pod_md5" = "$local_md5" ] && [ -n "$pod_md5" ] && [ "$pod_mode" != "$want_mode" ]; then
+    # Content is right but the permissions are not (e.g. lost +x): still drift.
+    mode_only=1
+    DRIFT_COUNT=$((DRIFT_COUNT + 1))
+  elif [ "$pod_md5" = "$local_md5" ] && [ -n "$pod_md5" ]; then
     matched=1
     MATCH_COUNT=$((MATCH_COUNT + 1))
   elif [ "$pod_md5" = "ABSENT" ] || [ -z "$pod_md5" ]; then
@@ -308,6 +333,9 @@ while IFS=$'\t' read -r SRC DST MODE_FLAG VIA; do
   if [ "$MODE" = "verify" ]; then
     if [ "$matched" = "1" ]; then
       ok "$DST ($(printf '%.8s' "$local_md5"))"
+    elif [ "$mode_only" = "1" ]; then
+      err "$DST  mode drift: want=$want_mode  pod=${pod_mode:-?}"
+      dim "src: $SRC  via: $VIA"
     elif [ "$pod_md5" = "ABSENT" ]; then
       warn "$DST  [absent on pod — needs push]"
     else
@@ -341,15 +369,18 @@ while IFS=$'\t' read -r SRC DST MODE_FLAG VIA; do
 
   if [ "$DRY_RUN" -eq 0 ]; then
     case "$VIA" in
-      kubectl) post_md5="$(md5_pod_kubectl "$DST")" ;;
-      ssh) post_md5="$(md5_pod_ssh "$DST")" ;;
-      container) post_md5="$(md5_container "$DST")" ;;
+      kubectl) post_stat="$(md5_pod_kubectl "$DST")" ;;
+      ssh) post_stat="$(md5_pod_ssh "$DST")" ;;
+      container) post_stat="$(md5_container "$DST")" ;;
     esac
-    if [ "$post_md5" = "$local_md5" ]; then
-      ok "verified $DST ($(printf '%.8s' "$post_md5"))"
+    post_md5="${post_stat%% *}"
+    post_mode=""
+    [ "$post_stat" != "$post_md5" ] && post_mode="${post_stat#* }"
+    if [ "$post_md5" = "$local_md5" ] && [ "$post_mode" = "$want_mode" ]; then
+      ok "verified $DST ($(printf '%.8s' "$post_md5"), mode $post_mode)"
       PUSH_COUNT=$((PUSH_COUNT + 1))
     else
-      err "post-push md5 mismatch on $DST  local=$(printf '%.8s' "$local_md5")  pod=$(printf '%.8s' "$post_md5")"
+      err "post-push mismatch on $DST  local=$(printf '%.8s' "$local_md5")/$want_mode  pod=$(printf '%.8s' "$post_md5")/${post_mode:-?}"
       FAIL_COUNT=$((FAIL_COUNT + 1))
     fi
   else
