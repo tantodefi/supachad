@@ -397,6 +397,15 @@ memory-lancedb, memory-wiki, phone-control, talk-voice, tokenjuice`)
 turn alongside gbrain queries; it is **not** orphaned and must not be
 deleted.
 
+`memory-lancedb` saves short messages (under 500 characters) that state a
+preference, fact or contact, or say "remember". It needs
+`scripts/chad-memory/patch-plugin.py` (applied by `chad-ops memory-register`,
+checked by `chad-ops doctor`): without it, every Open WebUI message looks
+over-long because `chad-shim` puts the operator context in front, and nothing is
+saved. Memories from Open WebUI start with `[operator <name>]`, and automatic
+recall skips those of other operators. gbrain pages are a separate store and are
+not imported.
+
 #### gstack
 
 gstack ships two distinct tiers; only the first works inside Chad's

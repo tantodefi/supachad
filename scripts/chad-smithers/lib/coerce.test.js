@@ -5,8 +5,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { ToolLoopAgent } from "ai";
 import { z } from "zod";
-import { extractJson, coerceJson } from "./coerce.js";
+import { extractJson, coerceJson, lastAnswerObject, tolerantAgent } from "./coerce.js";
 
 test("parses a bare JSON object", () => {
   assert.deepEqual(extractJson('{"a":1}'), { a: 1 });
@@ -46,4 +47,45 @@ test("coerceJson validates against a zod schema", () => {
 
 test("coerceJson without a schema returns the raw parsed value", () => {
   assert.deepEqual(coerceJson('{"x":1}'), { x: 1 });
+});
+
+const SCHEMA = '{"$schema":"x","type":"object","properties":{"summary":{"type":"string"}}}';
+
+test("lastAnswerObject skips an echoed schema and takes the last answer", () => {
+  assert.deepEqual(lastAnswerObject(`${SCHEMA}\n{"summary":"a"}\n{"summary":"b {x}"}`), {
+    summary: "b {x}",
+  });
+  assert.equal(lastAnswerObject(SCHEMA), undefined);
+  assert.equal(lastAnswerObject("{oops} no json"), undefined);
+  assert.deepEqual(lastAnswerObject('{oops} then {"summary":"c"} {"cut off'), { summary: "c" });
+});
+
+test("tolerantAgent only touches output that is not JSON", async () => {
+  // The real SDK agent, because how it exposes `output` is what broke.
+  const run = (text) =>
+    tolerantAgent(
+      new ToolLoopAgent({
+        id: "agent-1",
+        model: {
+          specificationVersion: "v3",
+          provider: "fake",
+          modelId: "fake",
+          supportedUrls: {},
+          doGenerate: async () => ({
+            content: [{ type: "text", text }],
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } },
+            warnings: [],
+          }),
+        },
+      }),
+    ).generate({ prompt: "p" });
+  // What Smithers reads first (engine.js).
+  const seen = (r) => r._output ?? r.output;
+  assert.equal(seen(await run('{"a":1}')), '{"a":1}');
+  assert.deepEqual(seen(await run(`${SCHEMA}\n{"summary":"a"}`)), { summary: "a" });
+  // Nothing usable: undefined, so Smithers asks the model again for JSON.
+  const prose = await run("sorry");
+  assert.equal(seen(prose), undefined);
+  assert.equal(prose.text, "sorry");
 });

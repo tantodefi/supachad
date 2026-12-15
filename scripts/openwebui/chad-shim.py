@@ -356,7 +356,10 @@ class Handler(BaseHTTPRequestHandler):
         if not op["identity"]:
             return ""
         header_line = f"[operator: {op['name'] or op['slug']} <{op['email']}> role={op['role'] or 'user'}]"
-        return f"{header_line}\n{op['identity'].rstrip()}\n---\n\n"
+        # chad-memory/patch-plugin.py cuts at the end line to find what the person
+        # typed, so the identity text (partly distilled from chats) can't hold one.
+        identity = op["identity"].rstrip().replace("[end operator context", "[operator context")
+        return f"{header_line}\n{identity}\n---\n[end operator context: {op['slug']}]\n\n"
 
     def _log_request(self, op: dict, body: dict) -> None:
         if not DEBUG_HEADERS:

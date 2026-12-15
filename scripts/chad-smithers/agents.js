@@ -71,6 +71,7 @@
 
 import { readFileSync } from "node:fs";
 import { execSync } from "node:child_process";
+import { tolerantAgent } from "./lib/coerce.js";
 import { clampOutput } from "./lib/model-limits.js";
 import { resolveDirectives, directiveSystemFor } from "./lib/directives.js";
 
@@ -278,26 +279,30 @@ const backends = {
       "chad-nemotron",
       !reasoning,
     );
-    return new ToolLoopAgent({
-      model,
-      // System = the arena-winning drafter prompt (opts.system, draft roles) only.
-      // The reasoning directive is gone — it never worked; reasoning is controlled
-      // at the request-body level (see reasoningOffFetch / openaiCompatModel).
-      ...(opts.system ? { instructions: opts.system, allowSystemInMessages: true } : {}),
-      // Frugal tier budget (env-overridable), CLAMPED to the model's registry
-      // ceiling. With reasoning truly off, 2048 is ample for a direct answer;
-      // reasoning-on tiers get headroom so chain-of-thought doesn't starve the answer.
-      maxOutputTokens: clampOutput(
-        modelId,
-        maxOut(opts.cheap, reasoning ? 32768 : 16384, reasoning ? 8192 : 2048),
-      ),
-      maxSteps: opts.cheap ? (reasoning ? 2 : 1) : (opts.maxSteps ?? 12),
-      // Abort the AI-SDK call if the hosted model hangs (connection released).
-      // opts.timeoutMs lets a task pin extra headroom — e.g. a cheap-tier task
-      // deliberately on the slow Ultra (email draft) needs more than the 120s cap.
-      timeout: { totalMs: opts.timeoutMs ?? (opts.cheap ? CHEAP_TIMEOUT_MS : CAPABLE_TIMEOUT_MS) },
-      ...opts.agent,
-    });
+    return tolerantAgent(
+      new ToolLoopAgent({
+        model,
+        // System = the arena-winning drafter prompt (opts.system, draft roles) only.
+        // The reasoning directive is gone — it never worked; reasoning is controlled
+        // at the request-body level (see reasoningOffFetch / openaiCompatModel).
+        ...(opts.system ? { instructions: opts.system, allowSystemInMessages: true } : {}),
+        // Frugal tier budget (env-overridable), CLAMPED to the model's registry
+        // ceiling. With reasoning truly off, 2048 is ample for a direct answer;
+        // reasoning-on tiers get headroom so chain-of-thought doesn't starve the answer.
+        maxOutputTokens: clampOutput(
+          modelId,
+          maxOut(opts.cheap, reasoning ? 32768 : 16384, reasoning ? 8192 : 2048),
+        ),
+        maxSteps: opts.cheap ? (reasoning ? 2 : 1) : (opts.maxSteps ?? 12),
+        // Abort the AI-SDK call if the hosted model hangs (connection released).
+        // opts.timeoutMs lets a task pin extra headroom — e.g. a cheap-tier task
+        // deliberately on the slow Ultra (email draft) needs more than the 120s cap.
+        timeout: {
+          totalMs: opts.timeoutMs ?? (opts.cheap ? CHEAP_TIMEOUT_MS : CAPABLE_TIMEOUT_MS),
+        },
+        ...opts.agent,
+      }),
+    );
   },
 
   // Anthropic via the AI SDK (NOT the CLI). Distinct from claudecode: this path
@@ -307,16 +312,18 @@ const backends = {
     if (!createAnthropic) throw new Error("agents.js: @ai-sdk/anthropic not installed");
     if (!env.ANTHROPIC_API_KEY) throw new Error("agents.js: ANTHROPIC_API_KEY not set");
     const provider = createAnthropic({ apiKey: env.ANTHROPIC_API_KEY });
-    return new ToolLoopAgent({
-      model: provider(env.CHAD_ANTHROPIC_MODEL || "claude-sonnet-4-6"),
-      maxOutputTokens: clampOutput(
-        env.CHAD_ANTHROPIC_MODEL || "claude-sonnet-4-6",
-        maxOut(opts.cheap, 8192, 1024),
-      ),
-      maxSteps: opts.cheap ? 1 : (opts.maxSteps ?? 8),
-      timeout: { totalMs: opts.cheap ? CHEAP_TIMEOUT_MS : CAPABLE_TIMEOUT_MS },
-      ...opts.agent,
-    });
+    return tolerantAgent(
+      new ToolLoopAgent({
+        model: provider(env.CHAD_ANTHROPIC_MODEL || "claude-sonnet-4-6"),
+        maxOutputTokens: clampOutput(
+          env.CHAD_ANTHROPIC_MODEL || "claude-sonnet-4-6",
+          maxOut(opts.cheap, 8192, 1024),
+        ),
+        maxSteps: opts.cheap ? 1 : (opts.maxSteps ?? 8),
+        timeout: { totalMs: opts.cheap ? CHEAP_TIMEOUT_MS : CAPABLE_TIMEOUT_MS },
+        ...opts.agent,
+      }),
+    );
   },
 
   // Truly-local lmstudio fallback (offline only).
@@ -328,16 +335,18 @@ const backends = {
       "lm-studio",
       "chad-local",
     );
-    return new ToolLoopAgent({
-      model,
-      maxOutputTokens: clampOutput(
-        env.CHAD_LOCAL_MODEL || "google/gemma-3-4b",
-        maxOut(opts.cheap, 4096, 1024),
-      ),
-      maxSteps: 1, // gemma-4b can't drive tool loops
-      timeout: { totalMs: CAPABLE_TIMEOUT_MS }, // local can be slow; generous cap
-      ...opts.agent,
-    });
+    return tolerantAgent(
+      new ToolLoopAgent({
+        model,
+        maxOutputTokens: clampOutput(
+          env.CHAD_LOCAL_MODEL || "google/gemma-3-4b",
+          maxOut(opts.cheap, 4096, 1024),
+        ),
+        maxSteps: 1, // gemma-4b can't drive tool loops
+        timeout: { totalMs: CAPABLE_TIMEOUT_MS }, // local can be slow; generous cap
+        ...opts.agent,
+      }),
+    );
   },
 
   // Claude via the `claude` CLI — uses the Max subscription, NOT API credits.
