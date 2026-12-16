@@ -386,6 +386,72 @@ memory_plugin_patch() {
   kx "echo $(base64 <"$HERE/chad-memory/patch-plugin.py" | tr -d '\n') | base64 -d | python3 -"
 }
 
+# Container sandboxes (OpenClaw 2026.10+): memory-lancedb is a separate npm
+# package, not in the image. Its bundle (plugin + LanceDB's native library,
+# built by chad-memory/build-runtime.sh) goes to a root-owned directory and is
+# loaded from there by path. Data lives under /sandbox/.openclaw: the container
+# policy keeps /sandbox/.openclaw-data read-only.
+MEMORY_RUNTIME_DIR=/usr/local/lib/chad-plugins/memory-lancedb
+MEMORY_PLUGIN_PKG="$MEMORY_RUNTIME_DIR/node_modules/@openclaw/memory-lancedb"
+MEMORY_PLUGIN_VERSION=2026.10.5
+MEMORY_DB_CONTAINER=/sandbox/.openclaw/memory/lancedb
+
+memory_runtime_install() {
+  if kx "grep -q '\"version\": *\"$MEMORY_PLUGIN_VERSION\"' $MEMORY_PLUGIN_PKG/package.json && test -f $MEMORY_RUNTIME_DIR/node_modules/@lancedb/lancedb-linux-arm64-gnu/lancedb.linux-arm64-gnu.node && echo y" | grep -q y; then
+    return 0
+  fi
+  local tgz="$RUNTIME_CACHE/memory-lancedb.tgz"
+  if [ ! -f "$tgz.sha256" ] || ! (cd "$RUNTIME_CACHE" && shasum -a 256 -c memory-lancedb.tgz.sha256 >/dev/null 2>&1); then
+    bad "memory-lancedb bundle missing or not matching its .sha256 in $RUNTIME_CACHE — build it with chad-memory/build-runtime.sh"
+    return 1
+  fi
+  docker exec -i -u 0 "$SANDBOX_CONTAINER" sh -c "rm -rf $MEMORY_RUNTIME_DIR && mkdir -p ${MEMORY_RUNTIME_DIR%/*} && tar xzf - --no-same-owner -C ${MEMORY_RUNTIME_DIR%/*}" <"$tgz" || {
+    bad "memory-lancedb bundle did not install"
+    return 1
+  }
+}
+
+memory_register_container() {
+  local cur out
+  memory_runtime_install || return 0
+  out=$(memory_plugin_patch | tail -1)
+  if [ "$out" != patched ]; then
+    bad "memory-lancedb left as is: ${out:-no answer from the sandbox}"
+    return 0
+  fi
+  # The embedding key is the provider's own value from openclaw.json: in a
+  # container that is OpenShell's stand-in, swapped for the real key at the
+  # proxy (the native NVIDIA profile allows /v1/embeddings). No key is written.
+  out=$(sshp "python3 - <<'PY'
+import json, subprocess
+c = json.load(open('/sandbox/.openclaw/openclaw.json'))
+key = ((c.get('models') or {}).get('providers') or {}).get('inference', {}).get('apiKey')
+if not key:
+    print('no inference provider key in openclaw.json'); raise SystemExit
+pkg = '$MEMORY_PLUGIN_PKG'
+p = c.get('plugins') or {}
+paths = list((p.get('load') or {}).get('paths') or [])
+cfg = {'embedding': {'apiKey': key, 'model': 'nvidia/nemotron-3.5-embed-1b',
+       'baseUrl': 'https://integrate.api.nvidia.com/v1', 'dimensions': 2048},
+       'dbPath': '$MEMORY_DB_CONTAINER', 'autoCapture': True, 'autoRecall': True}
+want = {'enabled': True, 'hooks': {'allowConversationAccess': True}, 'config': cfg}
+cur = (p.get('entries') or {}).get('memory-lancedb')
+if pkg in paths and cur == want and (p.get('slots') or {}).get('memory') == 'memory-lancedb':
+    print('already'); raise SystemExit
+sets = [('plugins.entries.memory-lancedb', want), ('plugins.slots.memory', 'memory-lancedb')]
+if pkg not in paths:
+    sets.insert(0, ('plugins.load.paths', paths + [pkg]))
+ok = all(subprocess.run(['openclaw', 'config', 'set', k, json.dumps(v), '--strict-json'],
+                        capture_output=True).returncode == 0 for k, v in sets)
+print('registered' if ok else 'failed')
+PY")
+  case "$(printf '%s\n' "$out" | tail -1)" in
+    already) ok "memory-lancedb already enabled" ;;
+    registered) ok "memory-lancedb $MEMORY_PLUGIN_VERSION enabled (the gateway hot-reloads it)" ;;
+    *) bad "memory-lancedb registration failed: $(printf '%s\n' "$out" | tail -1)" ;;
+  esac
+}
+
 cmd_memory_register() {
   step "memory-register (memory slot → memory-lancedb: auto-recall + autoCapture)"
   # memory-lancedb was silently off from before 2026-10-12 to 2026-10-19 (config
@@ -393,7 +459,7 @@ cmd_memory_register() {
   # memory slot from memory-core. Off again from 2026-11-23: NVIDIA retired
   # nemotron-3-embed-1b, and gbrain's config no longer holds the API key.
   if [ "$SANDBOX_MODE" = container ]; then
-    warn "memory-lancedb skipped: not yet verified with nemotron-3.5 on the container's newer OpenClaw"
+    memory_register_container
     return 0
   fi
   local cur out
