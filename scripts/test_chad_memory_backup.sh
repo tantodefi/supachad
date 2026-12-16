@@ -75,6 +75,14 @@ else
   echo "  skip gbrain copy (no flock on this host; the pod has it)"
 fi
 
+# The serve lookup must not match the shell running it (its command line
+# holds the pattern): that shell would kill itself.
+pat=$(sed -n "s/.*pgrep -f '\([^']*\)'.*/\1/p" "$here/chad-memory-backup.sh" | head -1)
+# A shell whose own command line names gbrain-bin and serve, as the real one does.
+self=$(sh -c "pgrep -f '$pat'; : /usr/local/bin/gbrain-bin cli.ts serve" | wc -l | tr -d ' ')
+check "serve lookup cannot match its own shell" "$self" 0
+check "restore test uses the same anchored lookup" "$(grep -cF "pkill -f '$pat'" "$here/chad-memory-restore-test.sh")" 1
+
 # ── retention ──
 names=$(
   for h in 00 01 02 03; do echo "20261216T${h}0000Z"; done

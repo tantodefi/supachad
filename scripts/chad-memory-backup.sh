@@ -168,7 +168,7 @@ cmd_gbrain() {
   mkdir -p "$out"
   # Cold copy: stop a running `gbrain serve`, hold gbrain's owner lock while
   # tar reads, restart serve. No gbrain command loads the database here.
-  if ! px "set -e; cd $GBRAIN_DIR; pid=\$(pgrep -f 'gbrain.*serve' | head -1 || true)
+  if ! px "set -e; cd $GBRAIN_DIR; pid=\$(pgrep -f '^[^ ]*gbrain-bin .*serve' | head -1 || true)
 if [ -n \"\$pid\" ]; then kill \"\$pid\"; for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 \"\$pid\" 2>/dev/null || break; sleep 1; done; fi
 rc=0; flock -w 300 brain.pglite.gbrain-owner.lock tar czf - brain.pglite || rc=\$?
 if [ -n \"\$pid\" ]; then (nohup gbrain serve >/dev/null 2>&1 &); fi

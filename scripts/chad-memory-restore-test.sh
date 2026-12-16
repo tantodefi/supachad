@@ -105,7 +105,7 @@ elif [ "$(sha "$snap/gbrain.tar.gz")" != "$(manifest_get "$snap/manifest.json" t
   rc=1
 else
   # Staging's own brain is moved aside, not deleted.
-  pxi "set -e; cd $GBRAIN_DIR; pkill -f 'gbrain.*serve' || true
+  pxi "set -e; cd $GBRAIN_DIR; pkill -f '^[^ ]*gbrain-bin .*serve' || true
 [ -e brain.pglite ] && mv brain.pglite brain.pglite.pre-restore-test-\$(date +%s)
 tar xzf -" <"$snap/gbrain.tar.gz" >/dev/null 2>&1
   pages=$(px "timeout 300 gbrain stats 2>/dev/null" | awk '/^Pages:/{print $2}')
