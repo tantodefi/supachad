@@ -29,6 +29,7 @@ run "premium escalation client" python3 "$here/chad-cron-wrappers/test_chad_prem
 run "env-first conformance guard" bash "$here/test_chad_cred_env_first.sh"
 run "gateway convergence respawn" bash "$here/test_gateway_convergence_respawn.sh"
 run "memory-lancedb register" bash "$here/test_chad_memory_register.sh"
+run "container exec" bash "$here/test_chad_ops_container_exec.sh"
 run "memory-lancedb capture and recall" node --test "$here/chad-memory/patch-plugin.test.mts"
 run "workflow JSON and health checks" node --test "$here/chad-smithers/lib/coerce.test.js" "$here/chad-smithers/lib/health-checks.test.ts"
 run "weekly retention sweep" bash "$here/test_chad_gbrain_prune.sh"

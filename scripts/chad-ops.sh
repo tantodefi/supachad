@@ -104,9 +104,39 @@ kx() {
     docker exec "$DOCKER_HOST" kubectl exec -n "$K8S_NS" "$POD" -- sh -c "$1" </dev/null 2>&1 | grep -viE 'UNDICI|trace-warnings'
   fi
 }
+# Container mode runs sandbox-user commands without `openshell sandbox exec`:
+# on 0.0.116 that relay can hang and never start the command, most often
+# around agent runs (docs/design/CHAD-UPGRADE-PLAN-2026-12.md). Instead, root
+# docker exec enters the OpenClaw gateway's network namespace, drops to the
+# sandbox user and starts from the gateway process's environment, so the proxy
+# settings and the vault-injected credentials match what exec would give. With
+# no gateway running (mid-restart), it exits 97 and the caller falls back.
+# shellcheck disable=SC2016 # expanded by the shell inside the container
+SANDBOX_USER_RUNNER='P=$(pgrep -o -f "^openclaw-gateway" || true)
+[ -n "$P" ] || exit 97
+exec nsenter -t "$P" -n -- setpriv --reuid="$(id -u sandbox)" --regid="$(id -g sandbox)" --init-groups \
+  python3 -c "import os, sys
+p = sys.argv[1]
+env = dict(x.split(\"=\", 1) for x in open(\"/proc/%s/environ\" % p).read().split(\"\\0\") if \"=\" in x)
+env[\"HOME\"] = \"/sandbox\"
+cmd = os.environ[\"CHAD_CMD\"]
+os.chdir(\"/sandbox\")
+os.execvpe(\"sh\", [\"sh\", \"-c\", cmd], env)" "$P"'
+
+sandbox_user_exec() {
+  local rc
+  docker exec -u 0 -e CHAD_CMD="$1" "$SANDBOX_CONTAINER" sh -c "$SANDBOX_USER_RUNNER" </dev/null
+  rc=$?
+  if [ "$rc" -eq 97 ]; then
+    "$OPENSHELL_BIN" --gateway "$GW_NAME" sandbox exec -n "$SANDBOX_NAME" --timeout 60 -- sh -c "$1" </dev/null
+    rc=$?
+  fi
+  return "$rc"
+}
+
 sshp() {
   if [ "$SANDBOX_MODE" = container ]; then
-    "$OPENSHELL_BIN" --gateway "$GW_NAME" sandbox exec -n "$SANDBOX_NAME" --timeout 60 -- sh -c "$1" </dev/null 2>&1 | grep -viE 'UNDICI|trace-warnings'
+    sandbox_user_exec "$1" 2>&1 | grep -viE 'UNDICI|trace-warnings'
   else
     ssh -n -o BatchMode=yes -o ConnectTimeout=12 "$SSH_HOST" "$1" 2>&1 | grep -viE 'UNDICI|trace-warnings'
   fi
