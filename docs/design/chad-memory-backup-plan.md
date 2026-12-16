@@ -5,7 +5,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Chad long-term memory backups
 
-Status: proposal, 2026-12-16. Nothing here is built yet.
+Status: built on 2026-12-16 on branch `chad/memory-backup-plan-20261216`, not
+installed. See [Turning it on](#turning-it-on).
 
 ## Why
 
@@ -20,13 +21,14 @@ On 2026-12-16 at about 02:02Z the live `chad` pod's agent container restarted
   backed them up. That includes the 6-hourly GitHub backup, the October cutover
   tarball and the 2026-12-13 `pod-sandbox.tar`, whose `.openclaw-data` holds
   only 12 entries.
-- A new, empty LanceDB table was created at 02:36Z and has been filling since.
+- A new LanceDB table was created at 02:36Z. By 18:40Z it held 0 rows: 48 KB
+  of table structure, no memories.
 
 ## Where each kind of memory lives (live pod, OpenClaw 2026.4.x)
 
 | Memory | Path in sandbox | Size now | Backed up today |
 |---|---|---|---|
-| LanceDB auto-capture and recall (`memory-lancedb` plugin) | `/sandbox/.openclaw-data/memory/lancedb/memories.lance/` (`dbPath` in `openclaw.json`) | 48 KB, new since the wipe | **No** |
+| LanceDB auto-capture and recall (`memory-lancedb` plugin) | `/sandbox/.openclaw-data/memory/lancedb/memories.lance/` (`dbPath` in `openclaw.json`) | 48 KB, 0 rows since the wipe | **No** |
 | gbrain (pages, links, facts, chunks, embeddings) | `/sandbox/.gbrain/brain.pglite/` (PGLite), config in `/sandbox/.gbrain/config.json` | 185 MB, 2506 pages, 0 embedded | Pages only, as markdown, to `chad-state/brain/` every 6 h |
 | Workspace memory notes | `/sandbox/.openclaw/workspace/` (`SOUL.md`, `MEMORY.md`, `memory/*.md` and so on) | 6.2 MB | Yes, `chad-state/workspace/` |
 | Agent sessions, flows, hooks, identities, experiments | `/sandbox/.openclaw-data/{agents,flows,hooks,identities,state/experiments}` | small | Yes, `[runtime-dirs]` in `scripts/chad-workspace-files.txt` |
@@ -125,6 +127,43 @@ Every prune refuses to delete the newest copy that passed a restore test.
 - **Old tarballs**: the two existing full tarballs hold `identity/device.json`.
   Leave them on the Mac only, mode 0600, and do not upload them.
 
+### Built
+
+| Piece | File |
+|---|---|
+| Backup job: `tick`, `lancedb`, `gbrain`, `offsite`, `prune`, `status`, `restore-lancedb` | `scripts/chad-memory-backup.sh` |
+| Count and id-hash manifest, no memory text | `scripts/chad-memory/lancedb-manifest.mts` |
+| Hourly launchd job | `scripts/openwebui/launchd/dev.nemoclaw.chad-memory-backup.plist` |
+| Staging restore test | `scripts/chad-memory-restore-test.sh` |
+| `chad-ops memory-restore`, run in `recover` before `memory-register` | `scripts/chad-ops.sh` |
+| `chad-ops doctor` warns when a backup is overdue | `scripts/chad-ops.sh` |
+| Tests | `scripts/test_chad_memory_backup.sh`, in `run-chad-tests.sh` |
+
+The manifest was checked against live on 2026-12-16 (read-only): it returned
+`{"tables":1,"rows":0,…}` and printed no memory text. The gbrain cold copy
+needs `flock`; the pod has it but this Mac does not, so its test runs only
+where `flock` exists.
+
+The Tier 2 restore needs the age private key. `chad-ops memory-restore` uses
+Tier 1 only. `chad-memory-restore-test.sh --offsite` tests Tier 2.
+
+### Turning it on
+
+Each step changes something outside the repo, so each needs the owner's
+go-ahead.
+
+1. `brew install age`. Then `age-keygen`, with the private key stored in
+   Keychain as `chad-memory-backup-age` and only the public `age1…` line
+   written to `~/.nemoclaw/backups/memory/age-recipient.txt`. Keep a second
+   copy of the key somewhere off the Mac: without it, the offsite copies
+   cannot be read.
+2. Create the private repo `tantodefi/chad-memory-backups`, with one commit so
+   releases can be tagged.
+3. Copy the plist to `~/Library/LaunchAgents/` and `launchctl load -w` it. Its
+   first `tick` takes a LanceDB snapshot right away.
+4. Run the restore test once in staging (`chad-staging.sh up`, the test, then
+   `down`), when the Mac is otherwise quiet.
+
 ### Restore test (staging only, never live)
 
 Run it monthly and after any change to the backup job or the memory plugin.
@@ -140,7 +179,8 @@ Run it monthly and after any change to the backup job or the memory plugin.
 4. Check the restore:
    - The row count and the id hash match the manifest.
    - One recall in a new session returns a hit, judged by count only, without
-     printing memory text.
+     printing memory text. This check is not in `chad-memory-restore-test.sh`
+     yet; do it by hand.
 5. Load the gbrain copy into staging gbrain. Check that `gbrain stats` page and
    chunk counts match the manifest and that `gbrain doctor` passes.
 6. `scripts/chad-staging.sh down`.
@@ -148,7 +188,7 @@ Run it monthly and after any change to the backup job or the memory plugin.
    `~/.nemoclaw/backups/memory/restore-tests.log`. The retention prune reads
    this log.
 
-### Related fixes (separate PRs)
+### Related fixes (branch `chad/recover-reliability-20261216`)
 
 1. `chad-restore-from-github`: stop hiding `gbrain import` stderr, and exit
    non-zero when the import fails, so recover reports it.

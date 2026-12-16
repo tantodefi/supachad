@@ -36,6 +36,7 @@
 #   chad-ops cron-reload    Re-register crons from the restored jobs.json
 #   chad-ops autorecover    (launchd) run recover only if the sandbox was wiped
 #   chad-ops embed-backfill Backfill gbrain embeddings (bg) after a restore
+#   chad-ops memory-restore LanceDB memories from the Mac backup, if the sandbox table is empty
 #   chad-ops chat-prune     Drop chat/<id> brain pages for chats deleted in OpenWebUI
 #   chad-ops memory-register  Enable memory-lancedb (auto-recall/capture) in the memory slot
 #   chad-ops bonjour-off    Disable the mDNS plugin that crashes the gateway
@@ -697,6 +698,21 @@ cmd_chat_prune() {
   fi
 }
 
+# LanceDB memories live only in the sandbox and in the Mac's memory backups
+# (scripts/chad-memory-backup.sh); chad-state does not hold them. Restores the
+# newest snapshot only when the sandbox table is missing or empty.
+cmd_memory_restore() {
+  step "memory-restore (LanceDB from ~/.nemoclaw/backups/memory when the table is empty)"
+  local out
+  if out=$(CHAD_SANDBOX_MODE="$SANDBOX_MODE" CHAD_SANDBOX_CONTAINER="$SANDBOX_CONTAINER" \
+    CHAD_DOCKER_HOST="$DOCKER_HOST" CHAD_K8S_NS="$K8S_NS" CHAD_POD="$POD" \
+    bash "$HERE/chad-memory-backup.sh" restore-lancedb --if-empty 2>&1); then
+    ok "${out##*\] }"
+  else
+    warn "${out##*\] } (continuing)"
+  fi
+}
+
 cmd_embed_backfill() {
   step "embed-backfill (gbrain embed --stale in background; NVIDIA NIM)"
   # After a restore the imported pages have no embeddings — semantic recall is
@@ -853,6 +869,13 @@ cmd_doctor() {
     warn "gbrain: $gpages pages, embed coverage ${gcov}% — semantic recall degraded (run: chad-ops gbrain-dims, then embed-backfill)"
   else
     ok "gbrain: $gh · $gpages pages · ${gcov}% embedded"
+  fi
+  # long-term memory backups (scripts/chad-memory-backup.sh)
+  local mb
+  if mb=$(bash "$HERE/chad-memory-backup.sh" status 2>&1); then
+    ok "memory backups: $(printf '%s' "$mb" | head -2 | tr '\n' ';' | sed 's/;$//')"
+  else
+    warn "memory backups overdue: $(printf '%s' "$mb" | head -2 | tr '\n' ';' | sed 's/;$//') (launchd dev.nemoclaw.chad-memory-backup)"
   fi
   # binaries
   local drift
@@ -1165,6 +1188,7 @@ cmd_recover() {
   cmd_bonjour_off     # before gateway restart: stops the ~20s crash loop
   cmd_skills_register # before gateway restart: loads Chad's custom skills
   cmd_mcp_register    # before gateway restart: loads the webui__* MCP tools
+  cmd_memory_restore  # before register and restart: LanceDB is not in chad-state
   cmd_memory_register # before gateway restart: lancedb auto-recall/capture
   cmd_restart_gateway
   # AFTER the restart: `cron add` talks to the gateway; on a cold start it is
@@ -1212,6 +1236,7 @@ main() {
     embed-backfill) cmd_embed_backfill ;;
     chat-prune) cmd_chat_prune ;;
     memory-register) cmd_memory_register ;;
+    memory-restore) cmd_memory_restore ;;
     bonjour-off) cmd_bonjour_off ;;
     gbrain-config) cmd_gbrain_config ;;
     skills-register) cmd_skills_register ;;
