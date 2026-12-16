@@ -31,6 +31,16 @@ from pathlib import Path
 HOME = Path(os.environ["HOME"])
 DB = Path(os.environ.get("WEBUI_DB", HOME / ".nemoclaw/openwebui/data/webui.db"))
 SSH_HOST = os.environ.get("CHAD_SSH_HOST", "openshell-chad")
+# Prints one chat id per line; exits non-zero when gbrain cannot list. Pages
+# through `gbrain list` (100 rows a call): gbrain >= 0.60 cannot `export`
+# inside the sandbox (Landlock denies open("/")), and list loads far less.
+BRAIN_LISTING_CMD = (
+    "set -eu; o=0; while :; do "
+    "out=$(gbrain list --slug-prefix chat/ --limit 100 --offset \"$o\" --sort updated_asc 2>/dev/null); "
+    "n=$(printf '%s\\n' \"$out\" | grep -c '^chat/' || true); "
+    "printf '%s\\n' \"$out\" | awk -F'\\t' '$1 ~ /^chat\\// {sub(/^chat\\//, \"\", $1); print $1}'; "
+    "[ \"$n\" -lt 100 ] && break; o=$((o + 100)); done"
+)
 LOOKBACK_HOURS = int(os.environ.get("LOOKBACK_HOURS", "25"))
 LOG_FILE = Path(os.environ.get("WEBUI_INGEST_LOG", HOME / ".nemoclaw/openwebui/webui-ingest.log"))
 PUT_TIMEOUT = int(os.environ.get("PUT_TIMEOUT", "60"))
@@ -223,7 +233,7 @@ def push_to_sandbox(slug: str, markdown: str) -> tuple[bool, str]:
     return True, "ok"
 
 
-def prune_deleted(apply: bool) -> None:
+def prune_deleted(apply: bool) -> bool:
     """Delete chat/<id> brain pages whose OpenWebUI chat no longer exists.
 
     Chats deleted in OpenWebUI kept their gbrain pages forever: by 2026-10-15
@@ -236,29 +246,28 @@ def prune_deleted(apply: bool) -> None:
     con.close()
     if not keep:
         log("prune: OpenWebUI has 0 chats — refusing to prune (wrong DB?)")
-        return
-    # gbrain list caps at 100 rows; export is the only full enumeration.
+        return True
     listing = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", SSH_HOST,
-         "set -eu; d=$(mktemp -d); gbrain export --dir \"$d\" >/dev/null 2>&1; "
-         "ls \"$d/chat\" 2>/dev/null | sed 's/\\.md$//'; rm -rf \"$d\""],
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=12", SSH_HOST, BRAIN_LISTING_CMD],
         capture_output=True, timeout=600,
     )
     if listing.returncode != 0:
-        log(f"prune: brain listing failed: {listing.stderr.decode('utf-8', 'replace')[:240]}")
-        return
+        log(f"prune: brain listing failed (rc={listing.returncode}): "
+            f"{listing.stderr.decode('utf-8', 'replace')[:240]}")
+        return False
     in_brain = set(listing.stdout.decode().split())
     stale = sorted(in_brain - keep)
     log(f"prune: brain chat pages={len(in_brain)} openwebui chats={len(keep)} stale={len(stale)}"
         + ("" if apply else " (dry run; pass --apply to delete)"))
     if not apply or not stale:
-        return
+        return True
     result = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", SSH_HOST,
          'n=0; while read -r s; do gbrain delete "chat/$s" --force >/dev/null 2>&1 && n=$((n+1)); done; echo "$n"'],
         input="\n".join(stale).encode() + b"\n", capture_output=True, timeout=3600,
     )
     log(f"prune: deleted {result.stdout.decode().strip() or 0} of {len(stale)} stale chat pages")
+    return result.returncode == 0
 
 
 def main() -> None:
@@ -323,6 +332,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     if "--prune-deleted" in sys.argv:
-        prune_deleted(apply="--apply" in sys.argv)
+        sys.exit(0 if prune_deleted(apply="--apply" in sys.argv) else 1)
     else:
         main()

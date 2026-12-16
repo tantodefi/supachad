@@ -138,7 +138,8 @@ sshp() {
   if [ "$SANDBOX_MODE" = container ]; then
     sandbox_user_exec "$1" 2>&1 | grep -viE 'UNDICI|trace-warnings'
   else
-    ssh -n -o BatchMode=yes -o ConnectTimeout=12 "$SSH_HOST" "$1" 2>&1 | grep -viE 'UNDICI|trace-warnings'
+    ssh -n -o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 \
+      "$SSH_HOST" "$1" 2>&1 | grep -viE 'UNDICI|trace-warnings'
   fi
 }
 
@@ -147,7 +148,7 @@ sshin() {
   if [ "$SANDBOX_MODE" = container ]; then
     docker exec -i -u sandbox "$SANDBOX_CONTAINER" sh -c "$1" 2>&1
   else
-    ssh -o BatchMode=yes -o ConnectTimeout=12 "$SSH_HOST" "$1" 2>&1
+    ssh -o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 "$SSH_HOST" "$1" 2>&1
   fi
 }
 
@@ -576,14 +577,23 @@ cmd_restore_data() {
   # GitHub snapshot — only do it when the state is actually gone, or on FORCE.
   # Page count, not size: an empty PGLite brain is already ~39M on disk.
   local gb idn
-  gb=$(sshp 'gbrain stats 2>&1 | sed -n "s/^Pages: *//p" | head -1')
+  gb=$(sshp 'timeout 180 gbrain stats 2>&1 | sed -n "s/^Pages: *//p" | head -1')
   idn=$(sshp 'test -s /sandbox/.openclaw/workspace/IDENTITY.md && echo y')
   if [ "${CHAD_FORCE_RESTORE:-0}" != 1 ] && [[ "$gb" =~ ^[0-9]+$ ]] && [ "$gb" -gt 0 ] && [ "$idn" = y ]; then
     ok "state survived (gbrain ${gb} pages + identity) — skipping restore (CHAD_FORCE_RESTORE=1 to override)"
     return 0
   fi
   warn "overwrites pod workspace state from the chad-state backup"
-  sshp 'chad-restore-from-github 2>&1 | tail -20'
+  local out rc
+  # shellcheck disable=SC2016 # expands in the sandbox
+  out=$(sshp 'chad-restore-from-github >/tmp/chad-restore.log 2>&1; rc=$?; tail -20 /tmp/chad-restore.log; echo "restore-rc=$rc"')
+  printf '%s\n' "$out" | grep -v '^restore-rc=' | sed 's/^/  /'
+  rc=$(printf '%s\n' "$out" | sed -n 's/^restore-rc=//p' | tail -1)
+  if [ "${rc:-1}" = 0 ]; then
+    ok "restore-data done"
+  else
+    bad "restore-data failed (exit ${rc:-unknown}) — recover will not mark the sandbox recovered until the brain has pages"
+  fi
 }
 
 # Fetch one [runtime] file from chad-state into /sandbox/.openclaw-data/<rel>.
@@ -1116,17 +1126,38 @@ cmd_autorecover() {
   fi
   mkdir -p "$(dirname "$last")" && date -u +%FT%TZ >"$last"
   step "autorecover: sandbox wiped (no $RECOVERED_MARK) — running recover $(date -u +%FT%TZ)"
+  # Watchdog: launchd starts no new run while this one lives, so a hung step
+  # (2026-12-16: 16 h in mark_recovered) stalls autorecover for good. Past
+  # the limit, end this run's process group; the next tick retries. Only when
+  # this script leads its own group (launchd), never an interactive shell's.
+  local wd=""
+  if [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ]; then
+    (
+      trap 'kill "$s" 2>/dev/null; exit 0' TERM
+      sleep "${CHAD_AUTORECOVER_MAX_SECS:-5400}" &
+      s=$!
+      wait "$s" || exit 0
+      echo "autorecover: recover exceeded ${CHAD_AUTORECOVER_MAX_SECS:-5400}s — stopping it" >&2
+      rmdir "$lock" 2>/dev/null
+      kill -TERM -- "-$$"
+    ) &
+    wd=$!
+  fi
   cmd_recover
+  [ -n "$wd" ] && kill "$wd" 2>/dev/null
+  return 0
 }
 
 mark_recovered() {
   # Only after the essentials are back, so autorecover retries a partial recover.
   local crons pages
-  crons=$(sshp 'openclaw cron list --json 2>/dev/null' | python3 -c 'import json,sys
+  # Bounded in the sandbox: on 2026-12-16 an unbounded `gbrain stats` here hung
+  # for 16 h, holding the autorecover lock so no later run could start.
+  crons=$(sshp 'timeout 120 openclaw cron list --json 2>/dev/null' | python3 -c 'import json,sys
 try:
     d = json.load(sys.stdin); print(len(d.get("jobs", d) if isinstance(d, dict) else d))
 except Exception: print(0)' 2>/dev/null)
-  pages=$(sshp 'gbrain stats 2>/dev/null' | awk '/^Pages:/{print $2}')
+  pages=$(sshp 'timeout 180 gbrain stats 2>/dev/null' | awk '/^Pages:/{print $2}')
   if [ "${crons:-0}" -ge "$POD_CRONS" ] && [ "${pages:-0}" -gt 0 ]; then
     sshp "mkdir -p \$(dirname $RECOVERED_MARK) && date -u +%FT%TZ > $RECOVERED_MARK" >/dev/null
     ok "recovered marker written (crons=$crons pages=$pages)"
