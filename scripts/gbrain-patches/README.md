@@ -17,16 +17,38 @@ The patch can be dropped once upstream ships these models. To check, run `grep n
 
 ## Building the runtime
 
-The chad image ships neither gbrain nor bun. `chad-ops recover` copies both in from `~/.nemoclaw/cache/runtime-bins/` (`bun`, plus `gbrain-lib.tgz`, which extracts to `/usr/local/lib/gbrain`). To rebuild `gbrain-lib.tgz`:
+The chad image ships neither gbrain nor bun. `chad-ops runtime-bins` (part of `chad-ops recover`) copies them in from `~/.nemoclaw/cache/runtime-bins/`:
 
-1. Check out the gbrain release tag.
-2. `git am` this patch.
-3. `bun install` for linux-arm64.
-4. Tar it as `gbrain/node_modules/gbrain`, the layout `/usr/local/bin/gbrain-bin` expects.
+- `gbrain-lib.tgz` extracts to `/usr/local/lib/gbrain`.
+- `gbrain-bin` is bun >= 1.4.4. gbrain >= 0.60 needs it, and it runs gbrain's `cli.ts`.
+- `bun` is installed as `/usr/local/bin/bun`.
 
-gbrain >= 0.60 requires bun >= 1.4.4.
+Pins live in `runtime.lock`: the upstream tag and commit, and the sha256 of each bun release zip and binary. `runtime-bins` refuses a cached `bun` or `gbrain-bin` that doesn't match them. It also refuses a `gbrain-lib.tgz` that doesn't match its `.sha256` file.
 
-`gbrain-wrapper.sh` (installed as `/usr/local/bin/gbrain`) exports `NVIDIA_API_KEY` from `/sandbox/.nemoclaw/credentials.json`.
+To build all three:
+
+```sh
+scripts/gbrain-patches/build-runtime.sh            # → ~/.nemoclaw/cache/runtime-bins-build
+```
+
+The script:
+
+1. Checks out the pinned commit and confirms the tag points at it.
+2. Applies every `*.patch` in this directory.
+3. Runs `bun install --frozen-lockfile --production` in the sandbox's base image.
+4. Smoke-tests `gbrain --version`.
+5. Packs a root-owned tarball.
+
+It never writes the live cache. Copy the files over yourself and keep the old ones.
+
+Check: a build of v0.60.767.0 with the patch is file-for-file identical to the hand-built cache Chad ran from 2026-11-24.
+
+To move gbrain to a newer release:
+
+1. Change `GBRAIN_TAG`, `GBRAIN_COMMIT` and `GBRAIN_VERSION` together.
+2. Rebuild.
+3. Check whether the patch is still needed.
+4. Rehearse with `chad-staging.sh` before live.
 
 ## CLI changes from 0.14 that scripts depend on
 

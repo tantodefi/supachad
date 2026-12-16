@@ -52,8 +52,10 @@ model is gone in 0.0.116.
    --from /Users/r/.nemoclaw/source/Dockerfile` → expect [1/8]..[8/8] "Deployment verified"
    (the #38 convergence-respawn in nemoclaw-start.sh makes [7/8] pass).
 7. **Deploy custom layer:** `CHAD_DEPLOY_VIA=container CHAD_SANDBOX=chad chad-deploy.sh --push`.
-8. **gbrain runtime:** docker cp the gbrain+bun tar into the container, extract as root (durable TODO:
-   bake a `bun install github:tantodefi/gbrain` + patches layer into the chad Dockerfile).
+8. **gbrain runtime:** `CHAD_SANDBOX_MODE=container CHAD_SANDBOX=chad chad-ops.sh runtime-bins` copies
+   upstream gbrain + bun from `~/.nemoclaw/cache/runtime-bins` and checks them against
+   `scripts/gbrain-patches/runtime.lock` (build with `scripts/gbrain-patches/build-runtime.sh`).
+   `recover` runs this too.
 9. **Recover:** `CHAD_SANDBOX_MODE=container CHAD_SANDBOX=chad chad-ops.sh recover` (chown, gbrain-fix,
    gate-sync, cron-reload, skills-register, gbrain-config, creds-sync).
 10. **Restore memory:** docker cp chad's `brain.pglite` + apply the **halfvec/2048 schema fix**

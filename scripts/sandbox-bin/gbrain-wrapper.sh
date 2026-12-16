@@ -10,9 +10,10 @@
 #     environment. Cron sessions don't inherit interactive env, so without
 #     this shim embeddings fail with "OPENAI_API_KEY environment variable
 #     is missing".
-#   - Our patched gbrain (tantodefi/gbrain fork) also honors
-#     GBRAIN_EMBED_MODEL / GBRAIN_EMBED_DIMENSIONS / GBRAIN_EMBED_INPUT_TYPE
-#     so the same binary can target OpenAI or NVIDIA NIM embeddings.
+#   - The old v0.14 runtime (tantodefi/gbrain fork, retired) also honored
+#     GBRAIN_EMBED_MODEL / GBRAIN_EMBED_DIMENSIONS / GBRAIN_EMBED_INPUT_TYPE.
+#     Chad now runs upstream garrytan/gbrain (scripts/gbrain-patches/runtime.lock),
+#     which uses its native `nvidia:` recipe and NVIDIA_API_KEY (see below).
 #
 # Config file shape (written by chad-setup.sh, see step 3b):
 #   {
