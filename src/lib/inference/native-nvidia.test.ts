@@ -56,7 +56,7 @@ function adapter(overrides: Partial<OpenShellProviderAdapter> = {}): OpenShellPr
 }
 
 describe("native NVIDIA OpenShell provider", () => {
-  it("ships a profile limited to the native models and chat-completions operations (#12558)", () => {
+  it("ships a profile limited to the native models, chat-completions and embeddings operations (#12558)", () => {
     const source = fs.readFileSync(nativeNvidiaProviderProfilePath(), "utf8");
     const profile = parseCheckedInProviderProfileContract(source);
 
@@ -69,6 +69,7 @@ describe("native NVIDIA OpenShell provider", () => {
         rules: [
           { allow: { method: "GET", path: "/v1/models" } },
           { allow: { method: "POST", path: "/v1/chat/completions" } },
+          { allow: { method: "POST", path: "/v1/embeddings" } },
         ],
       }),
     ]);

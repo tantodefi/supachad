@@ -22,6 +22,7 @@ endpoints:
     rules:
       - allow: { method: GET, path: "/v1/models" }
       - allow: { method: POST, path: "/v1/chat/completions" }
+      - allow: { method: POST, path: "/v1/embeddings" }
 binaries:
   - /usr/local/bin/node
   - /usr/bin/node

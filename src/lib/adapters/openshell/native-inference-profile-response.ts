@@ -36,6 +36,7 @@ const nvidiaBoundary = {
   rules: [
     { method: "GET", path: "/v1/models" },
     { method: "POST", path: "/v1/chat/completions" },
+    { method: "POST", path: "/v1/embeddings" },
   ],
 } as const satisfies NativeProfileBoundary;
 

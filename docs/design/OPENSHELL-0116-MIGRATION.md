@@ -59,6 +59,18 @@ model is gone in 0.0.116.
 10. **Restore memory:** docker cp chad's `brain.pglite` + apply the **halfvec/2048 schema fix**
     (NOT a naive `gbrain init` — fresh init re-runs `CREATE INDEX hnsw` on vector(2048) → FAILS; see
     [[project_gbrain_embed_stack]]); embed-backfill.
+    **memory-lancedb** (OpenClaw 2026.10 ships it as a separate package):
+    - Build the bundle with `scripts/chad-memory/build-runtime.sh` and copy
+      `memory-lancedb.tgz` and its `.sha256` into `~/.nemoclaw/cache/runtime-bins`.
+    - Copy the live table from `/sandbox/.openclaw-data/memory/lancedb` to
+      `/sandbox/.openclaw/memory/lancedb`, owned by sandbox. The container policy keeps
+      `.openclaw-data` read-only.
+    - Run `openclaw doctor --fix` as sandbox. It assigns the old rows to the default agent;
+      2026.10 refuses the table until then.
+    - Then `chad-ops memory-register`. It installs the bundle and patches it
+      (`patch-plugin.py`: nemotron-3.5 input_type, operator labels).
+    - It registers the plugin with the provider's stand-in key. The native NVIDIA profile
+      allows `/v1/embeddings`.
 11. **Serving:** ensure chad-shim running in-container (8901); `forward service --target-port 8901
     --local 127.0.0.1:8901 chad` (persistent via launchd); point OWUI/nvidia-proxy at host:8901.
     Retire the SSH-tunnel + pod-gateway watchdogs (container self-supervises the gateway).

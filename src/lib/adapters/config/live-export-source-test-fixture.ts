@@ -326,6 +326,7 @@ function nativeNvidiaEndpoint(): Record<string, unknown> {
           path: "/v1/chat/completions",
         },
       },
+      { allow: { ...emptyNativeAllow, method: "POST", path: "/v1/embeddings" } },
     ],
     allowedIps: [],
     denyRules: [],

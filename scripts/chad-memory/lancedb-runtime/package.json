@@ -1,0 +1,12 @@
+{
+  "name": "chad-memory-lancedb-runtime",
+  "version": "0.0.0",
+  "private": true,
+  "description": "memory-lancedb for OpenClaw 2026.10 container sandboxes, with LanceDB's linux-arm64 native package. Built by ../build-runtime.sh, installed by chad-ops memory-register.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@lancedb/lancedb-linux-arm64-gnu": "0.39.0",
+    "@openclaw/memory-lancedb": "2026.10.5"
+  },
+  "$comment": "SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\nSPDX-License-Identifier: Apache-2.0"
+}
