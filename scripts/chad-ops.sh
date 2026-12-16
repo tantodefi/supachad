@@ -932,7 +932,21 @@ put_into_sandbox() {
   fi
 }
 
-GBRAIN_RUNTIME_VERSION="0.60.767.0"
+# gbrain/bun pins (version, bun sha256s): scripts/gbrain-patches/runtime.lock,
+# also read by gbrain-patches/build-runtime.sh, which builds the cache files.
+# shellcheck source=gbrain-patches/runtime.lock
+. "$HERE/gbrain-patches/runtime.lock"
+GBRAIN_RUNTIME_VERSION="$GBRAIN_VERSION"
+
+# cached_ok FILE SHA256 — the cached file exists and matches its pin. A stale or
+# hand-swapped binary must not reach the sandbox: OpenShell then pins the wrong
+# hash for that path until the sandbox is recreated.
+cached_ok() {
+  [ -f "$1" ] || return 1
+  [ "$(shasum -a 256 "$1" | awk '{print $1}')" = "$2" ] && return 0
+  bad "$(basename "$1") in $RUNTIME_CACHE does not match runtime.lock — rebuild with gbrain-patches/build-runtime.sh"
+  return 1
+}
 
 cmd_runtime_bins() {
   step "runtime-bins (gh, proton-tool-bin, bun, gbrain ${GBRAIN_RUNTIME_VERSION} lib + gbrain-bin)"
@@ -949,18 +963,25 @@ cmd_runtime_bins() {
         bad "$b missing in container and not cached in $RUNTIME_CACHE"
         continue
       }
+      # shellcheck disable=SC2154 # set by runtime.lock
+      if [ "$b" = bun ]; then cached_ok "$RUNTIME_CACHE/bun" "$BUN_SHA256_aarch64" || continue; fi
       # kx returns grep's status (1 on empty output), so don't chain on it.
       put_into_sandbox "$RUNTIME_CACHE/$b" "/usr/local/bin/$b" && {
-        kx "chmod 755 /usr/local/bin/$b" >/dev/null
+        kx "chown 0:0 /usr/local/bin/$b && chmod 755 /usr/local/bin/$b" >/dev/null # docker cp keeps the host uid
         n=$((n + 1))
       }
     done
   fi
   # gbrain lib: must be exactly GBRAIN_RUNTIME_VERSION (a 0.14 lib can't read a 0.60 brain).
   if ! kx "grep -q '\"version\": *\"$GBRAIN_RUNTIME_VERSION\"' /usr/local/lib/gbrain/node_modules/gbrain/package.json && echo y" | grep -q y; then
-    if [ -f "$RUNTIME_CACHE/gbrain-lib.tgz" ]; then
+    if [ -f "$RUNTIME_CACHE/gbrain-lib.tgz.sha256" ] \
+      && ! (cd "$RUNTIME_CACHE" && shasum -a 256 -c gbrain-lib.tgz.sha256 >/dev/null 2>&1); then
+      bad "gbrain-lib.tgz in $RUNTIME_CACHE does not match its .sha256 — rebuild with gbrain-patches/build-runtime.sh"
+    elif [ -f "$RUNTIME_CACHE/gbrain-lib.tgz" ]; then
+      # --no-same-owner: extracted as root, so the library stays root-owned even
+      # from an older tarball packed with the builder's uid.
       put_into_sandbox "$RUNTIME_CACHE/gbrain-lib.tgz" /tmp/gbrain-lib.tgz && {
-        kx 'mkdir -p /usr/local/lib && rm -rf /usr/local/lib/gbrain && tar xzf /tmp/gbrain-lib.tgz -C /usr/local/lib && rm -f /tmp/gbrain-lib.tgz' >/dev/null
+        kx 'mkdir -p /usr/local/lib && rm -rf /usr/local/lib/gbrain && tar xzf /tmp/gbrain-lib.tgz --no-same-owner -C /usr/local/lib && rm -f /tmp/gbrain-lib.tgz' >/dev/null
         n=$((n + 1))
       }
     else
@@ -973,13 +994,14 @@ cmd_runtime_bins() {
   # gbrain-wrapper.sh execs it with cli.ts.
   if kx 'head -c 2 /usr/local/bin/gbrain-bin 2>/dev/null' | grep -q '^#!' \
     || ! kx 'test -x /usr/local/bin/gbrain-bin && echo y' | grep -q y; then
-    if [ -x "$RUNTIME_CACHE/gbrain-bin" ]; then
+    # shellcheck disable=SC2154 # set by runtime.lock
+    if [ -x "$RUNTIME_CACHE/gbrain-bin" ] && cached_ok "$RUNTIME_CACHE/gbrain-bin" "$GBRAIN_BUN_SHA256_aarch64"; then
       put_into_sandbox "$RUNTIME_CACHE/gbrain-bin" /tmp/gbrain-bin && {
         kx 'install -m 755 /tmp/gbrain-bin /usr/local/bin/gbrain-bin && rm -f /tmp/gbrain-bin' >/dev/null
         n=$((n + 1))
       }
     else
-      bad "gbrain-bin (bun >= 1.4.4) not cached in $RUNTIME_CACHE"
+      bad "gbrain-bin (bun >= 1.4.4) not usable from $RUNTIME_CACHE"
     fi
   fi
   ok "runtime bins present ($n installed)"

@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Pins for Chad's gbrain runtime. build-runtime.sh builds from these, and
+# `chad-ops runtime-bins` refuses cached binaries that don't match them.
+# Shell syntax: sourced by both scripts. To move gbrain, change the tag and
+# commit together, rebuild, and rehearse in staging first (chad-staging.sh).
+
+GBRAIN_REPO=https://github.com/garrytan/gbrain
+GBRAIN_TAG=v0.60.767.0
+GBRAIN_COMMIT=fb281567d2aac5578523b5b676be7d509cd18d83
+GBRAIN_VERSION=0.60.767.0
+
+# gbrain >= 0.60 needs bun >= 1.4.4. It runs as /usr/local/bin/gbrain-bin, so
+# /usr/local/bin/bun can keep its own version (OpenShell pins each egress
+# binary's hash per path).
+GBRAIN_BUN_VERSION=1.4.5
+GBRAIN_BUN_ZIP_SHA256_aarch64=18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84
+GBRAIN_BUN_SHA256_aarch64=04778f1f42399a69d086853e9c7af4acf574b2f21a43d0dc673853d8b84a2923
+
+# /usr/local/bin/bun for everything else.
+BUN_VERSION=1.3.13
+BUN_ZIP_SHA256_aarch64=70bae41b3908b0a120e1e58c5c8af30e74afae3b8d11b0d3fdd8e787ddfb4b22
+BUN_SHA256_aarch64=67892bb6734ef352f90a964f0a2a680d5f6e6d15bdb5510e56b8065ac4d599ae
+
+# bun install runs in the sandbox's base image.
+GBRAIN_BUILD_IMAGE=node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea
