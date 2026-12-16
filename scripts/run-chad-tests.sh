@@ -33,6 +33,7 @@ run "memory-lancedb capture and recall" node --test "$here/chad-memory/patch-plu
 run "workflow JSON and health checks" node --test "$here/chad-smithers/lib/coerce.test.js" "$here/chad-smithers/lib/health-checks.test.ts"
 run "weekly retention sweep" bash "$here/test_chad_gbrain_prune.sh"
 run "deploy mode drift" bash "$here/test_chad_deploy_modes.sh"
+run "staging guards" bash "$here/test_chad_staging.sh"
 
 echo "=================================="
 [ "$rc" -eq 0 ] && echo "ALL CHAD SUITES PASSED" || echo "SOME CHAD SUITES FAILED"
