@@ -104,10 +104,17 @@ elif [ "$(sha "$snap/gbrain.tar.gz")" != "$(manifest_get "$snap/manifest.json" t
   record gbrain fail "$(basename "$snap")"
   rc=1
 else
-  # Staging's own brain is moved aside, not deleted.
-  pxi "set -e; cd $GBRAIN_DIR; pkill -f '^[^ ]*gbrain-bin .*serve' || true
-[ -e brain.pglite ] && mv brain.pglite brain.pglite.pre-restore-test-\$(date +%s)
-tar xzf -" <"$snap/gbrain.tar.gz" >/dev/null 2>&1
+  # Staging's own brain is moved aside, not deleted. The snapshot holds only
+  # brain.pglite; a fresh sandbox has no config.json, so write live's (engine
+  # and path, no keys) when it is missing.
+  if ! pxi "set -e; cd $GBRAIN_DIR; pkill -f '^[^ ]*gbrain-bin .*serve' || true
+if [ -e brain.pglite ]; then mv brain.pglite brain.pglite.pre-restore-test-\$(date +%s); fi
+tar xzf -
+[ -e config.json ] || printf '{\"engine\":\"pglite\",\"database_path\":\"%s/brain.pglite\"}\n' \"\$PWD\" >config.json" \
+    <"$snap/gbrain.tar.gz" >"$WORK/unpack.err" 2>&1; then
+    echo "  unpack failed:"
+    tail -5 "$WORK/unpack.err" | sed 's/^/    /'
+  fi
   pages=$(px "timeout 300 gbrain stats 2>/dev/null" | awk '/^Pages:/{print $2}')
   want=$(manifest_get "$snap/manifest.json" pages)
   if [ -n "$pages" ] && [ "$pages" = "$want" ]; then
