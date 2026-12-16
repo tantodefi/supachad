@@ -102,5 +102,11 @@ check "down leaves a label that was disabled disabled" "$(cat "$tmp/label")" dis
 check "down reports a changed live file" "$(printf '%s' "$out" | grep -c 'LIVE CHANGED')" 1
 check "down exits 1 when live changed" "$rc" 1
 
+# Recover installs gbrain/bun first, from the real home's cache (the throwaway HOME has none).
+steps=$(grep -oE 'for c in [a-z -]+; do' "$here/chad-staging.sh" | head -1)
+check "recover starts with runtime-bins" "$(printf '%s' "$steps" | awk '{print $4}')" runtime-bins
+# shellcheck disable=SC2016 # a literal pattern
+check "recover reads the real runtime cache" "$(grep -c 'CHAD_RUNTIME_CACHE="${CHAD_RUNTIME_CACHE:-$REAL_HOME/' "$here/chad-staging.sh")" 1
+
 [ "$fail" -eq 0 ] && echo "PASS chad-staging guards" || echo "FAIL chad-staging guards"
 exit "$fail"

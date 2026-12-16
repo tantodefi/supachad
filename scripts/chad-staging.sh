@@ -155,8 +155,11 @@ cmd_up() {
 
   say "recover (no crons, no credentials)"
   local c
-  for c in chown gbrain-fix skills-register mcp-register memory-register bonjour-off; do
+  # runtime-bins first: the image has no gbrain or bun, and gbrain-fix needs them.
+  # Its cache lives in the real home; the throwaway HOME has none.
+  for c in runtime-bins chown gbrain-fix skills-register mcp-register memory-register bonjour-off; do
     staging_env env CHAD_SANDBOX_MODE=container CHAD_SANDBOX="$NAME" CHAD_GATEWAY="$GATEWAY" \
+      CHAD_RUNTIME_CACHE="${CHAD_RUNTIME_CACHE:-$REAL_HOME/.nemoclaw/cache/runtime-bins}" \
       CHAD_OPENSHELL_BIN="$OPENSHELL" bash "$HERE/chad-ops.sh" "$c" >>"$STATE/recover.log" 2>&1 || true
   done
   grep -E '✓|✗|!' "$STATE/recover.log" | sed 's/\x1b\[[0-9;]*m//g' || true
