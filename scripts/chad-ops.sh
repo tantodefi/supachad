@@ -229,6 +229,10 @@ cmd_proton_wrap() {
 # down again, because runtime-bins only replaces binaries in container mode.
 # Swap in the cached current build (it reads PROTON_APP_VERSION; built from
 # .github/skills/proton-calendar, see BUILD.md) whenever the pod has the old one.
+# This only sticks before the container's first Proton call: OpenShell pins an
+# egress binary's hash on first use and then denies a changed file. recover runs
+# proton-wrap before anything else talks to Proton, so after a wipe it holds;
+# on a pod that already used the old build, restart the container first.
 proton_bin_current() {
   local cache="$RUNTIME_CACHE/proton-tool-bin"
   if kx 'grep -a -c PROTON_APP_VERSION /usr/local/bin/proton-tool-bin 2>/dev/null' | grep -q '^[1-9]'; then
@@ -927,10 +931,28 @@ cmd_doctor() {
   # proton-tool wrapper (email-check cron + proton-calendar skill)
   if kx 'head -c2 /usr/local/bin/proton-tool' | grep -q '^#!'; then ok "proton-tool wrapper installed"; else bad "proton-tool is the raw binary — email/calendar broken (run: chad-ops proton-wrap)"; fi
   # The pre-2026-10-14 build hard-codes web-mail@5.0.36, which Proton rejects (422
-  # "out of date"). proton-wrap swaps in the cached current build (an in-place
-  # swap worked on the live pod on 2026-12-17). No login here: SRP logins are
+  # "out of date"). proton-wrap swaps in the cached current build, which works
+  # only before the first Proton call in a fresh container: OpenShell pins each
+  # egress binary's hash on first use, and a later swap is denied ("binary
+  # integrity check failed", seen 2026-12-17). Once the old build is pinned,
+  # only a container restart clears it. No login here: SRP logins are
   # rate-limited and can trigger a CAPTCHA.
   if kx 'grep -a -c PROTON_APP_VERSION /usr/local/bin/proton-tool-bin' | grep -q '^[1-9]'; then ok "proton-tool-bin is a current build"; else bad "proton-tool-bin is the retired web-mail@5.0.36 build — Proton rejects it, email/calendar down (run: chad-ops proton-wrap)"; fi
+  # Last email sweep, from chad-mail-check's status file (the cron run itself
+  # reads "ok" even when Proton failed).
+  local es
+  es=$(kx 'cat /sandbox/.openclaw/workspace/state/email-status.json 2>/dev/null' | python3 -c '
+import json, sys
+try:
+    s = json.load(sys.stdin)
+except Exception:
+    print("none"); sys.exit()
+print(("ok " if s.get("ok") else "fail ") + s.get("ts", "?") + " " + (s.get("reason") or ""))' 2>/dev/null)
+  case "$es" in
+    ok\ *) ok "email sweep OK (last ${es#ok })" ;;
+    fail\ *) bad "email sweep failing: ${es#fail }" ;;
+    *) warn "no email sweep recorded yet (email-check cron)" ;;
+  esac
   # gh auth (github/gh-issues skills shell out to gh)
   local ghw
   ghw=$(sshp 'env -u GH_TOKEN -u GITHUB_TOKEN gh api user --jq .login 2>/dev/null')

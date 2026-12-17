@@ -38,6 +38,7 @@ run "memory-lancedb capture and recall" node --test "$here/chad-memory/patch-plu
 run "memory-lancedb 2026.10 patch" node --test "$here/chad-memory/patch-plugin-split.test.mts"
 run "workflow JSON and health checks" node --test "$here/chad-smithers/lib/coerce.test.js" "$here/chad-smithers/lib/health-checks.test.ts"
 run "weekly retention sweep" bash "$here/test_chad_gbrain_prune.sh"
+run "mail check reports Proton failures" bash "$here/test_chad_mail_check_status.sh"
 run "deploy mode drift" bash "$here/test_chad_deploy_modes.sh"
 run "staging guards" bash "$here/test_chad_staging.sh"
 
