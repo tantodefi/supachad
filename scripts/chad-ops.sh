@@ -212,12 +212,36 @@ cmd_proton_wrap() {
   # proton-calendar skill failing "PROTON_USERNAME and PROTON_PASSWORD must be set".
   if kx 'head -c2 /usr/local/bin/proton-tool' | grep -q '^#!'; then
     ok "proton-tool wrapper present"
+    proton_bin_current
     return 0
   fi
   local b64
   b64=$(base64 <"$HERE/sandbox-bin/proton-tool-wrapper.sh" | tr -d '\n')
   kx "[ -x /usr/local/bin/proton-tool-bin ] || cp /usr/local/bin/proton-tool /usr/local/bin/proton-tool-bin; echo '$b64' | base64 -d > /usr/local/bin/proton-tool && chmod 755 /usr/local/bin/proton-tool && echo done" >/dev/null
+  # Before whoami: the first Proton call should come from the current build.
+  proton_bin_current
   if sshp 'timeout 60 proton-tool whoami 2>&1' | grep -qviE 'must be set|error'; then ok "proton-tool wrapper installed, whoami OK"; else bad "proton-tool still failing (creds-sync first?)"; fi
+}
+
+# The pod image bakes the pre-2026-10-14 proton-tool (web-mail@5.0.36), which
+# Proton rejects (422, Code 5003 "out of date"), and a recreated pod reverts
+# /usr/local to the image. On 2026-12-17 a pod wipe put it back and email went
+# down again, because runtime-bins only replaces binaries in container mode.
+# Swap in the cached current build (it reads PROTON_APP_VERSION; built from
+# .github/skills/proton-calendar, see BUILD.md) whenever the pod has the old one.
+proton_bin_current() {
+  local cache="$RUNTIME_CACHE/proton-tool-bin"
+  if kx 'grep -a -c PROTON_APP_VERSION /usr/local/bin/proton-tool-bin 2>/dev/null' | grep -q '^[1-9]'; then
+    return 0
+  fi
+  if [ ! -f "$cache" ] || ! grep -a -q PROTON_APP_VERSION "$cache"; then
+    bad "proton-tool-bin is the retired web-mail@5.0.36 build and $cache is missing or also old: build it (BUILD.md) for linux/arm64"
+    return 1
+  fi
+  put_into_sandbox "$cache" /tmp/proton-tool-bin.new \
+    && kx 'install -m 755 -o 0 -g 0 /tmp/proton-tool-bin.new /usr/local/bin/proton-tool-bin && rm -f /tmp/proton-tool-bin.new && echo y' | grep -q y \
+    && ok "proton-tool-bin replaced with the current build ($(shasum -a 256 "$cache" | cut -c1-12))" \
+    || bad "could not install $cache into the sandbox"
 }
 
 cmd_handshake_sync() {
@@ -903,10 +927,10 @@ cmd_doctor() {
   # proton-tool wrapper (email-check cron + proton-calendar skill)
   if kx 'head -c2 /usr/local/bin/proton-tool' | grep -q '^#!'; then ok "proton-tool wrapper installed"; else bad "proton-tool is the raw binary — email/calendar broken (run: chad-ops proton-wrap)"; fi
   # The pre-2026-10-14 build hard-codes web-mail@5.0.36, which Proton rejects (422
-  # "out of date"). Not swappable in place (OpenShell fingerprints binaries at
-  # sandbox creation), so it lands with the cutover image. No login here: SRP
-  # logins are rate-limited and can trigger a CAPTCHA.
-  if kx 'grep -a -c PROTON_APP_VERSION /usr/local/bin/proton-tool-bin' | grep -q '^[1-9]'; then ok "proton-tool-bin is a current build"; else bad "proton-tool-bin is the retired web-mail@5.0.36 build — Proton rejects it, email/calendar down (fix ships with the cutover)"; fi
+  # "out of date"). proton-wrap swaps in the cached current build (an in-place
+  # swap worked on the live pod on 2026-12-17). No login here: SRP logins are
+  # rate-limited and can trigger a CAPTCHA.
+  if kx 'grep -a -c PROTON_APP_VERSION /usr/local/bin/proton-tool-bin' | grep -q '^[1-9]'; then ok "proton-tool-bin is a current build"; else bad "proton-tool-bin is the retired web-mail@5.0.36 build — Proton rejects it, email/calendar down (run: chad-ops proton-wrap)"; fi
   # gh auth (github/gh-issues skills shell out to gh)
   local ghw
   ghw=$(sshp 'env -u GH_TOKEN -u GITHUB_TOKEN gh api user --jq .login 2>/dev/null')
