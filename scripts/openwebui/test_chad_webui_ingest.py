@@ -4,7 +4,13 @@
 
 Run: python3 scripts/openwebui/test_chad_webui_ingest.py   (also works under pytest)"""
 import importlib.util
+import os
+import sqlite3
+import stat
+import subprocess
+import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location("webui_ingest", Path(__file__).with_name("chad-webui-ingest.py"))
@@ -57,6 +63,65 @@ class Rendering(unittest.TestCase):
         self.assertIn("\n# a comment\n", page)
         self.assertIn("## 1. Assistant", page)
         self.assertIn("[op](people/op)", page)
+
+
+
+class PruneListing(unittest.TestCase):
+    """The brain listing pages through `gbrain list` and fails loudly."""
+
+    def run_listing(self, gbrain_body):
+        with tempfile.TemporaryDirectory() as d:
+            gb = Path(d, "gbrain")
+            gb.write_text("#!/bin/sh\n" + gbrain_body)
+            gb.chmod(gb.stat().st_mode | stat.S_IEXEC)
+            env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"])
+            return subprocess.run(["sh", "-c", wi.BRAIN_LISTING_CMD], capture_output=True, text=True, env=env)
+
+    def test_pages_past_the_100_row_cap(self):
+        # 250 chat pages, served 100 at a time by --offset, plus one non-chat row.
+        body = (
+            'o=0; while [ $# -gt 0 ]; do [ "$1" = --offset ] && o=$2; shift; done\n'
+            'i=$o; while [ $i -lt 250 ] && [ $i -lt $((o+100)) ]; do printf "chat/c%d\\tt\\tx\\ty\\n" $i; i=$((i+1)); done\n'
+            'printf "people/p\\tt\\tx\\ty\\n"\n'
+        )
+        r = self.run_listing(body)
+        self.assertEqual(r.returncode, 0)
+        ids = r.stdout.split()
+        self.assertEqual(len(ids), 250)
+        self.assertEqual(ids[0], "c0")
+        self.assertNotIn("people/p", ids)
+
+    def test_a_gbrain_failure_fails_the_listing(self):
+        r = self.run_listing("exit 3\n")
+        self.assertNotEqual(r.returncode, 0)
+
+
+class PruneResult(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        db = Path(self.tmp.name, "webui.db")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE chat (id TEXT)")
+        con.execute("INSERT INTO chat VALUES ('keep')")
+        con.commit()
+        con.close()
+        self.patch = mock.patch.object(wi, "DB", db)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def test_a_failed_listing_is_a_failure_not_done(self):
+        failed = subprocess.CompletedProcess([], 255, b"", b"ssh: connect timed out")
+        with mock.patch.object(wi.subprocess, "run", return_value=failed), mock.patch.object(wi, "log"):
+            self.assertIs(wi.prune_deleted(apply=True), False)
+
+    def test_a_dry_run_with_a_listing_succeeds(self):
+        listed = subprocess.CompletedProcess([], 0, b"keep\ngone\n", b"")
+        with mock.patch.object(wi.subprocess, "run", return_value=listed) as run, mock.patch.object(wi, "log"):
+            self.assertIs(wi.prune_deleted(apply=False), True)
+        self.assertEqual(run.call_count, 1)
 
 
 if __name__ == "__main__":

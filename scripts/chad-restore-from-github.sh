@@ -28,6 +28,7 @@ WORKSPACE_FILES_LIST="${CHAD_WORKSPACE_FILES_LIST:-/usr/local/share/chad/chad-wo
 
 log() { echo "[restore] $*"; }
 warn() { echo "[restore] $*" >&2; }
+restore_failed=0
 
 if [ -z "${GITHUB_TOKEN:-}" ] && [ -f "$CREDS" ]; then
   GITHUB_TOKEN="$(python3 -c "
@@ -170,11 +171,19 @@ if [ -d "$tmp_dir/state/brain" ] && command -v gbrain >/dev/null 2>&1; then
       HOME=/sandbox gbrain pricing set nvidia:nemotron-3.5-embed-1b --rate 0 --source https://build.nvidia.com >/dev/null 2>&1 || true
       HOME=/sandbox gbrain transcripts archive off >/dev/null 2>&1 || true
     fi
-    if HOME=/sandbox gbrain import "$tmp_dir/state/brain" --no-embed 2>/dev/null; then
+    # Keep gbrain's stderr: on 2026-12-16 a wiped pod's import failed with it
+    # discarded, and recover reported success with an empty brain.
+    import_err="$(mktemp /tmp/chad-restore-import.XXXXXX)"
+    if HOME=/sandbox gbrain import "$tmp_dir/state/brain" --no-embed 2>"$import_err"; then
       log "Brain import complete"
     else
-      warn "Brain import failed — run 'HOME=/sandbox gbrain import brain/ --no-embed' manually"
+      import_rc=$?
+      restore_failed=1
+      warn "Brain import failed (exit ${import_rc}); last gbrain errors:"
+      grep -viE 'UNDICI|trace-warnings' "$import_err" | tail -5 | sed 's/^/[restore]   /' >&2 || true
+      warn "Retry: HOME=/sandbox gbrain import <chad-state>/brain --no-embed"
     fi
+    rm -f "$import_err"
     if [ -n "$GBRAIN_SERVE_PID" ]; then
       HOME=/sandbox nohup gbrain serve >/dev/null 2>&1 &
       log "gbrain serve restarted"
@@ -202,4 +211,9 @@ if ! pgrep -f chad-shim.py >/dev/null 2>&1; then
     HOME=/sandbox nohup /usr/local/bin/chad-shim.py >/tmp/chad-shim.log 2>&1 &
     log "chad-shim started (image copy)"
   fi
+fi
+
+if [ "$restore_failed" -ne 0 ]; then
+  warn "Restore finished with failures — see above"
+  exit 1
 fi
