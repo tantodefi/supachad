@@ -124,5 +124,52 @@ class PruneResult(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
 
 
+class OperatorsOnly(unittest.TestCase):
+    ROWS = [("c1", "u1", "t", 0, 1, "{}", "Op@Example.com"),
+            ("c2", "u2", "t", 0, 1, "{}", "member@example.com"),
+            ("c3", "u3", "t", 0, 1, "{}", "")]
+
+    def test_keeps_only_operator_chats_case_insensitively(self):
+        self.assertEqual([r[0] for r in wi.operator_rows(self.ROWS, {"op@example.com"})], ["c1"])
+
+    def test_no_operators_keeps_nothing(self):
+        self.assertEqual(wi.operator_rows(self.ROWS, set()), [])
+
+    def test_operators_come_from_host_creds_list_or_string(self):
+        with tempfile.TemporaryDirectory() as d:
+            creds = Path(d) / "c.json"
+            for value in (["A@x.io", " b@y.io "], "A@x.io, b@y.io"):
+                creds.write_text(__import__("json").dumps({"CHAD_OPERATOR_ALLOWLIST": value}))
+                with mock.patch.object(wi, "HOST_CREDS", creds), mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("CHAD_INGEST_OPERATORS", None)
+                    self.assertEqual(wi.load_operators(), {"a@x.io", "b@y.io"})
+
+    def test_missing_creds_means_no_operators(self):
+        with mock.patch.object(wi, "HOST_CREDS", Path("/nonexistent/c.json")):
+            os.environ.pop("CHAD_INGEST_OPERATORS", None)
+            self.assertEqual(wi.load_operators(), set())
+
+    def test_sweep_pushes_nothing_from_members(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "webui.db"
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE user (id TEXT, email TEXT)")
+            con.execute("CREATE TABLE chat (id TEXT, user_id TEXT, title TEXT, created_at REAL, updated_at REAL, chat TEXT, archived INT)")
+            chat = __import__("json").dumps({"history": {"messages": {"a": msg("a", None, ts=1)}, "currentId": "a"}})
+            con.executemany("INSERT INTO user VALUES (?, ?)", [("u1", "op@example.com"), ("u2", "member@example.com")])
+            con.executemany("INSERT INTO chat VALUES (?, ?, 't', 0, ?, ?, 0)",
+                            [("c1", "u1", 9e9, chat), ("c2", "u2", 9e9, chat)])
+            con.commit()
+            con.close()
+            pushed = []
+            with mock.patch.object(wi, "DB", db), mock.patch.object(wi, "STATE_FILE", Path(d) / "s.json"), \
+                    mock.patch.object(wi, "push_to_sandbox", side_effect=lambda slug, md: pushed.append(slug) or (True, "")), \
+                    mock.patch.object(wi, "log"), mock.patch.dict(os.environ, {"CHAD_INGEST_OPERATORS": "op@example.com"}):
+                wi.main()
+            self.assertIn("chat/c1", pushed)
+            self.assertNotIn("chat/c2", pushed)
+            self.assertEqual([p for p in pushed if p.startswith("people/")], ["people/" + wi.operator_slug("op@example.com")])
+
+
 if __name__ == "__main__":
     unittest.main()
