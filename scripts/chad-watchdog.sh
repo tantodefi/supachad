@@ -10,8 +10,9 @@
 #   chad-watchdog.sh status   print the last state of each check
 #
 # Checks: the public site answers through Cloudflare (not 5xx), the pod is
-# Running and ready, the shim and gateway answer inside the pod, and the memory
-# and full backups are fresh. A check alerts (macOS notification) when it starts
+# Running and ready, the shim and gateway answer inside the pod, the last email
+# sweep reached Proton (chad-mail-check's status file) within EMAIL_MAX_H, and
+# the memory and full backups are fresh. A check alerts (macOS notification) when it starts
 # failing, again every CHAD_WATCHDOG_REMIND_H hours while it stays down, and
 # once when it recovers. Log: ~/Library/Logs/chad-watchdog.log.
 set -uo pipefail
@@ -26,6 +27,9 @@ LOG="${CHAD_WATCHDOG_LOG:-$HOME/Library/Logs/chad-watchdog.log}"
 REMIND_S=$((${CHAD_WATCHDOG_REMIND_H:-6} * 3600))
 FULL_ROOT="${CHAD_FULL_BACKUP_ROOT:-$HOME/.nemoclaw/backups/full}"
 FULL_MAX_H="${CHAD_WATCHDOG_FULL_MAX_H:-192}"
+# email-check runs hourly except 03-05 UTC, so 4 h is the longest normal gap.
+EMAIL_MAX_H="${CHAD_WATCHDOG_EMAIL_MAX_H:-5}"
+EMAIL_STATUS="${CHAD_EMAIL_STATUS_FILE:-/sandbox/.openclaw/workspace/state/email-status.json}"
 # Scripts it reads status from; the installed copy sets this to the live checkout.
 SCRIPTS="${CHAD_WATCHDOG_SCRIPTS:-$HERE}"
 NOTIFY="${CHAD_WATCHDOG_NOTIFY:-osascript}" # "none" in tests
@@ -75,6 +79,27 @@ check_gateway() {
     return 1
   }
 }
+# The cron run shows "ok" even when the sweep failed (OpenClaw grades the
+# agent turn, not the script), so read the sweep's own status file.
+check_email() {
+  local j
+  j=$(docker exec "$KHOST" kubectl exec -n "$NS" "$POD" -- cat "$EMAIL_STATUS" 2>/dev/null)
+  [ -n "$j" ] || {
+    echo "no email sweep recorded"
+    return 1
+  }
+  printf '%s' "$j" | python3 -c '
+import json, sys, datetime as dt
+s = json.load(sys.stdin)
+age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(s["ts"].replace("Z", "+00:00"))).total_seconds() / 3600
+if not s.get("ok"):
+    print("email down: %s (%s sweeps)" % (s.get("reason", "?")[:90], s.get("consecutive_failures", "?")))
+    sys.exit(1)
+if age > float(sys.argv[1]):
+    print("no email sweep for %d h" % age)
+    sys.exit(1)
+' "$EMAIL_MAX_H"
+}
 check_memory_backup() {
   bash "$SCRIPTS/chad-memory-backup.sh" status >/dev/null 2>&1 || {
     echo "memory backup overdue"
@@ -95,7 +120,7 @@ check_full_backup() {
   }
 }
 
-CHECKS="site pod shim gateway memory_backup full_backup"
+CHECKS="site pod shim gateway email memory_backup full_backup"
 
 run() {
   local c reason now prev since last line="" downs=0

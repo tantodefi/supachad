@@ -80,21 +80,14 @@ trap 'rm -f "$INBOX" "$CLASSIFIED"' EXIT
 
 # Step 1 — chad-mail-check handles its own budget gate, memory append, and
 # inbox surfacing. We capture stdout for parsing.
-if /usr/local/bin/chad-mail-check >"$INBOX" 2>&1; then
-  CHECK_STATUS="ok"
-else
-  rc=$?
-  CHECK_STATUS="FAILED (exit $rc)"
-  {
-    echo ""
-    echo "## Email-check (cron wrapper) — ${TS}"
-    echo "Status: chad-mail-check ${CHECK_STATUS}"
-    echo ""
-    echo '```'
-    head -80 "$INBOX"
-    echo '```'
-  } >>"$MEMORY_FILE"
-  echo "email-check: chad-mail-check ${CHECK_STATUS}"
+/usr/local/bin/chad-mail-check >"$INBOX" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  # chad-mail-check already recorded the failure (status file + one memory
+  # line when it is new); repeat only its reason, so the cron summary says
+  # FAILED instead of "total=0".
+  reason="$(grep -m1 '^chad-mail-check: FAILED ' "$INBOX" | sed 's/^chad-mail-check: FAILED //')"
+  echo "email-check: FAILED ${reason:-chad-mail-check exit $rc}"
   exit "$rc"
 fi
 
@@ -277,8 +270,8 @@ if [ -n "$MARK_READ_IDS" ]; then
   fi
 fi
 
-# Step 4 — memory append.
-{
+# Step 4 — memory append (skipped when the sweep found nothing to do).
+[ "${TOTAL:-0}" -gt 0 ] && {
   echo ""
   echo "## Email-check (cron wrapper) — ${TS}"
   echo "Inbox total: ${TOTAL}"
