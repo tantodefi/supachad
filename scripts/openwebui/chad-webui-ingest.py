@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sqlite3
+import shlex
 import subprocess
 import sys
 import time
@@ -228,16 +229,30 @@ def render_chat(
     return "\n".join(lines)
 
 
-def push_to_sandbox(slug: str, markdown: str) -> tuple[bool, str]:
-    # gbrain put takes --content <string>; passing megabytes through argv
-    # risks E2BIG. Stream the content to a temp file inside the sandbox
-    # via SSH stdin, then invoke gbrain put against the temp.
-    remote_script = (
-        'set -eu; tmp=$(mktemp); '
+def remote_put_script(slug: str) -> str:
+    """Shell run in the sandbox: content on stdin, written to gbrain at <slug>.
+
+    gbrain refuses to overwrite an existing page without its current revision
+    (revision_required), so a chat that changed after its first copy never
+    updated. Read the revision first and pass it; a new page gets none. A page
+    that changes between the read and the write still fails (and retries next
+    sweep) rather than being overwritten blind.
+    """
+    q = shlex.quote(slug)
+    return (
+        "set -eu; tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; "
         'cat >"$tmp"; '
-        f'gbrain put {slug!r} --content "$(cat \"$tmp\")"; '
-        'rm -f "$tmp"'
+        f"rev=$(gbrain get {q} --json 2>/dev/null | python3 -c "
+        "'import json,sys; print(json.load(sys.stdin).get(\"revision\") or \"\")' 2>/dev/null || true); "
+        f'gbrain put {q} --reason "OpenWebUI chat ingest" '
+        '${rev:+--expected-revision "$rev"} <"$tmp"'
     )
+
+
+def push_to_sandbox(slug: str, markdown: str) -> tuple[bool, str]:
+    # Content goes through SSH stdin to a temp file in the sandbox and into
+    # gbrain put on stdin, never argv (megabytes there risk E2BIG).
+    remote_script = remote_put_script(slug)
     try:
         result = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", SSH_HOST, remote_script],
