@@ -171,5 +171,83 @@ class OperatorsOnly(unittest.TestCase):
             self.assertEqual([p for p in pushed if p.startswith("people/")], ["people/" + wi.operator_slug("op@example.com")])
 
 
+FAKE_GBRAIN = r"""#!/usr/bin/env bash
+# Pages are files under $GB/<slug>; revision = a counter in <slug>.rev.
+set -u
+cmd=$1; slug=$2; shift 2
+f="$GB/$slug"
+case "$cmd" in
+get)
+  [ -f "$f" ] || exit 1
+  printf '{"slug":"%s","revision":"r%s"}\n' "$slug" "$(cat "$f.rev")" ;;
+put)
+  exp=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --expected-revision) exp=$2; shift 2 ;; --reason) shift 2 ;; *) echo "bad arg $1" >&2; exit 2 ;; esac
+  done
+  if [ -f "$f" ]; then
+    [ -n "$exp" ] || { echo "Error [revision_required]: The page already exists" >&2; exit 1; }
+    [ "$exp" = "r$(cat "$f.rev")" ] || { echo "Error [revision_conflict]" >&2; exit 1; }
+    echo $(($(cat "$f.rev") + 1)) >"$f.rev"
+  else
+    mkdir -p "$(dirname "$f")"; echo 1 >"$f.rev"
+  fi
+  cat >"$f" ;;
+esac
+"""
+
+FAKE_SSH = """#!/usr/bin/env bash
+# ssh -o BatchMode=yes <host> <script>: run the script here instead.
+exec bash -c "$4"
+"""
+
+
+class PageUpdates(unittest.TestCase):
+    """push_to_sandbox runs its real remote script against a fake gbrain that,
+    like the real one, refuses to overwrite a page without its revision."""
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        root = Path(self.d.name)
+        (root / "bin").mkdir()
+        for name, body in (("gbrain", FAKE_GBRAIN), ("ssh", FAKE_SSH)):
+            (root / "bin" / name).write_text(body)
+            (root / "bin" / name).chmod(0o755)
+        self.gb = root / "brain"
+        env = {"PATH": f"{root / 'bin'}:{os.environ['PATH']}", "GB": str(self.gb)}
+        self.env = mock.patch.dict(os.environ, env)
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.d.cleanup()
+
+    def test_a_new_page_is_created(self):
+        self.assertEqual(wi.push_to_sandbox("chat/c1", "first"), (True, "ok"))
+        self.assertEqual((self.gb / "chat/c1").read_text(), "first")
+
+    def test_an_existing_page_is_updated(self):
+        self.assertTrue(wi.push_to_sandbox("chat/c1", "first")[0])
+        self.assertEqual(wi.push_to_sandbox("chat/c1", "second, longer"), (True, "ok"))
+        self.assertEqual((self.gb / "chat/c1").read_text(), "second, longer")
+        self.assertEqual((self.gb / "chat/c1.rev").read_text().strip(), "2")
+
+    def test_people_pages_update_too(self):
+        for text in ("v1", "v2", "v3"):
+            self.assertTrue(wi.push_to_sandbox("people/op", text)[0])
+        self.assertEqual((self.gb / "people/op").read_text(), "v3")
+
+    def test_a_failed_write_reports_the_error(self):
+        (self.gb / "chat").mkdir(parents=True)
+        (self.gb / "chat/c1").write_text("x")
+        (self.gb / "chat/c1.rev").write_text("not-a-number\n")
+        with mock.patch.object(wi, "remote_put_script",
+                               return_value="gbrain put chat/c1 --expected-revision stale <&0"):
+            ok, err = wi.push_to_sandbox("chat/c1", "y")
+        self.assertFalse(ok)
+        self.assertIn("revision_conflict", err)
+        self.assertEqual((self.gb / "chat/c1").read_text(), "x")
+
+
 if __name__ == "__main__":
     unittest.main()
