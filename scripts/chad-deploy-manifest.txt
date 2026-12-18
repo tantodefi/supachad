@@ -97,6 +97,8 @@ scripts/openwebui/chad-experiment-skill.md  /sandbox/.openclaw-data/skills/chad-
 scripts/openwebui/openwebui-skill.md                         /sandbox/.openclaw-data/skills/openwebui/SKILL.md                                644 ssh
 .github/skills/proton-calendar/SKILL.md                      /sandbox/.openclaw-data/skills/proton-calendar/SKILL.md                          644 ssh
 .github/skills/proton-calendar/EMAIL-POLICY.md               /sandbox/.openclaw-data/skills/proton-calendar/EMAIL-POLICY.md                   644 ssh
+.github/skills/google-reader/SKILL.md                        /sandbox/.openclaw-data/skills/google-reader/SKILL.md                            644 ssh
+scripts/openwebui/tools/google_reader.py                     /sandbox/.openclaw-data/skills/google-reader/google_reader.py                    755 ssh
 .github/skills/chad-bug-intake/SKILL.md                      /sandbox/.openclaw-data/skills/chad-bug-intake/SKILL.md                          644 ssh
 .github/skills/chad-bug-intake/scripts/create-bug-issue.sh   /sandbox/.openclaw-data/skills/chad-bug-intake/scripts/create-bug-issue.sh       755 ssh
 .github/skills/chad-bug-intake/scripts/create-child-issues.sh  /sandbox/.openclaw-data/skills/chad-bug-intake/scripts/create-child-issues.sh   755 ssh
