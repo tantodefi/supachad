@@ -1,0 +1,17 @@
+# Skills and plugins Chad is given but has no use for: each costs prompt tokens
+# in every session (skills: name + description; plugins: their tools).
+# `chad-memory-audit.sh skills` lists the ones still on; `--apply` turns them off.
+# Keep anything a wrapper or cron relies on (device-pair: chad-cron-reload's
+# gateway auth; acpx and acp-router: the Codex ACP wrapper).
+
+[skills]
+weather
+node-connect
+taskflow
+taskflow-inbox-triage
+skill-creator
+healthcheck
+
+[plugins]
+phone-control
+talk-voice

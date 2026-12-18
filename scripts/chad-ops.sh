@@ -37,6 +37,7 @@
 #   chad-ops autorecover    (launchd) run recover only if the sandbox was wiped
 #   chad-ops embed-backfill Backfill gbrain embeddings (bg) after a restore
 #   chad-ops memory-restore LanceDB memories from the Mac backup, if the sandbox table is empty
+#   chad-ops memory-audit   Read-only: startup files (size, stock templates), LanceDB rows, duplicate gbrain books, unused skills ("skills --apply" turns those off)
 #   chad-ops chat-prune     Drop chat/<id> brain pages for chats deleted in OpenWebUI
 #   chad-ops memory-register  Enable memory-lancedb (auto-recall/capture) in the memory slot
 #   chad-ops bonjour-off    Disable the mDNS plugin that crashes the gateway
@@ -927,6 +928,14 @@ cmd_doctor() {
   else
     warn "memory backups overdue: $(printf '%s' "$mb" | head -2 | tr '\n' ';' | sed 's/;$//') (launchd dev.nemoclaw.chad-memory-backup)"
   fi
+  # startup workspace files: a wipe or onboard can leave OpenClaw's stock templates (scripts/chad-memory-audit.sh)
+  local tmpl
+  tmpl=$(bash "$HERE/chad-memory-audit.sh" bootstrap 2>/dev/null | grep 'STOCK TEMPLATE' | sed -E 's/.*bootstrap: ([A-Z]+\.md).*/\1/' | tr '\n' ' ')
+  if [ -n "$tmpl" ]; then
+    warn "workspace files still OpenClaw's stock templates: $tmpl(chad-ops memory-audit)"
+  else
+    ok "workspace persona files filled in"
+  fi
   # binaries
   local drift
   drift=$( (cd "$HERE" && ./chad-deploy.sh --verify 2>/dev/null | grep -oE 'drift=[0-9]+  absent=[0-9]+'))
@@ -1310,6 +1319,7 @@ main() {
     chat-prune) cmd_chat_prune ;;
     memory-register) cmd_memory_register ;;
     memory-restore) cmd_memory_restore ;;
+    memory-audit) bash "$HERE/chad-memory-audit.sh" "$@" ;;
     bonjour-off) cmd_bonjour_off ;;
     gbrain-config) cmd_gbrain_config ;;
     skills-register) cmd_skills_register ;;
