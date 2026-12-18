@@ -33,7 +33,10 @@ KHOST="${CHAD_DOCKER_HOST:-openshell-cluster-nemoclaw}"
 NS="${CHAD_K8S_NS:-openshell}"
 POD="${CHAD_POD:-chad}"
 SOURCE_DIR="${CHAD_SOURCE_DIR:-$HOME/.nemoclaw/source}"
+# The installed copy in ~/.nemoclaw/ops-bin has no chad-memory-backup.sh next to
+# it, so fall back to the checkout's.
 MEMBK="${CHAD_MEMORY_BACKUP_SCRIPT:-$HERE/chad-memory-backup.sh}"
+[ -n "${CHAD_MEMORY_BACKUP_SCRIPT:-}" ] || [ -f "$MEMBK" ] || MEMBK="$SOURCE_DIR/scripts/chad-memory-backup.sh"
 LOG="$ROOT/restore-tests.log"
 # Workspace files a working Chad needs (relative to the sandbox tar root).
 REQUIRED_FILES="sandbox/.openclaw/openclaw.json sandbox/.openclaw/cron/jobs.json
@@ -60,6 +63,10 @@ newest() { find "$1" -mindepth 1 -maxdepth 1 -type d -name '20*Z' 2>/dev/null | 
 
 cmd_backup() {
   local ts dir rc snap lsnap n
+  [ -f "$MEMBK" ] || {
+    warn "chad-memory-backup.sh not found at $MEMBK: set CHAD_MEMORY_BACKUP_SCRIPT or CHAD_SOURCE_DIR"
+    return 1
+  }
   ts=$(stamp)
   dir="$ROOT/$ts.partial"
   mkdir -p "$dir" && chmod 700 "$ROOT" "$dir" || return 1
