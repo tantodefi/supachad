@@ -37,11 +37,13 @@
 #   chad-ops autorecover    (launchd) run recover only if the sandbox was wiped
 #   chad-ops embed-backfill Backfill gbrain embeddings (bg) after a restore
 #   chad-ops memory-restore LanceDB memories from the Mac backup, if the sandbox table is empty
+#   chad-ops memory-audit   Read-only: startup files (size, stock templates), LanceDB rows, duplicate gbrain books, unused skills ("skills --apply" turns those off)
 #   chad-ops chat-prune     Drop chat/<id> brain pages for chats deleted in OpenWebUI
 #   chad-ops memory-register  Enable memory-lancedb (auto-recall/capture) in the memory slot
 #   chad-ops bonjour-off    Disable the mDNS plugin that crashes the gateway
 #   chad-ops gbrain-config  Rewrite gbrain embed config (NVIDIA key/model)
 #   chad-ops skills-register  Set skills.load.extraDirs → Chad's custom skills
+#   chad-ops skills-trim      Turn off unused bundled skills/plugins (CHAD_SKILLS_OFF)
 #   chad-ops mcp-register   Register the chad-webui MCP server (webui__* tools)
 #   chad-ops gate-check     Verify the Chad-lite allowlist denies/allows correctly
 #   chad-ops inbox-prune    Strip watchdog error noise from the agent-inbox
@@ -392,6 +394,45 @@ cmd_skills_register() {
   fi
   sshp 'openclaw config set skills.load.extraDirs --strict-json "[\"/sandbox/.openclaw-data/skills\"]" 2>&1 | grep -i updated | head -1' >/dev/null
   ok "extraDirs set (gateway restart applies it)"
+}
+
+# Bundled skills and plugins Chad has no use for: each adds text to every
+# prompt. Turned off, not removed (set enabled=true to bring one back). The
+# setting lives in openclaw.json, which a pod wipe resets, so recover reapplies it.
+CHAD_SKILLS_OFF="${CHAD_SKILLS_OFF:-weather node-connect taskflow taskflow-inbox-triage skill-creator healthcheck}"
+CHAD_PLUGINS_OFF="${CHAD_PLUGINS_OFF:-phone-control talk-voice}"
+
+# Prints the skill/plugin keys that are not yet off, e.g. "skills.entries.weather".
+skills_trim_pending() {
+  sshp "python3 -c \"
+import json, sys
+c = json.load(open('/sandbox/.openclaw/openclaw.json'))
+for kind, names in (('skills', sys.argv[1].split()), ('plugins', sys.argv[2].split())):
+    entries = (c.get(kind) or {}).get('entries') or {}
+    for n in names:
+        if (entries.get(n) or {}).get('enabled') is not False:
+            print(kind + '.entries.' + n)
+\" '$CHAD_SKILLS_OFF' '$CHAD_PLUGINS_OFF'" | grep -E '^(skills|plugins)\.entries\.[A-Za-z0-9_-]+$'
+}
+
+cmd_skills_trim() {
+  step "skills-trim (unused bundled skills/plugins off; a wipe resets them)"
+  local pending key n=0
+  pending=$(skills_trim_pending)
+  if [ -z "$pending" ]; then
+    ok "all $(($(wc -w <<<"$CHAD_SKILLS_OFF") + $(wc -w <<<"$CHAD_PLUGINS_OFF"))) already off"
+    return 0
+  fi
+  for key in $pending; do
+    sshp "openclaw config set $key.enabled false 2>&1 | grep -i updated | head -1" >/dev/null
+    n=$((n + 1))
+  done
+  pending=$(skills_trim_pending)
+  if [ -z "$pending" ]; then
+    ok "$n turned off (gateway restart applies it)"
+  else
+    warn "still on: $(tr '\n' ' ' <<<"$pending")"
+  fi
 }
 
 # chad-webui-mcp exposes chad-webui as native webui__* tools; the openwebui
@@ -915,6 +956,14 @@ cmd_doctor() {
   else
     warn "memory backups overdue: $(printf '%s' "$mb" | head -2 | tr '\n' ';' | sed 's/;$//') (launchd dev.nemoclaw.chad-memory-backup)"
   fi
+  # startup workspace files: a wipe or onboard can leave OpenClaw's stock templates (scripts/chad-memory-audit.sh)
+  local tmpl
+  tmpl=$(bash "$HERE/chad-memory-audit.sh" bootstrap 2>/dev/null | grep 'STOCK TEMPLATE' | sed -E 's/.*bootstrap: ([A-Z]+\.md).*/\1/' | tr '\n' ' ')
+  if [ -n "$tmpl" ]; then
+    warn "workspace files still OpenClaw's stock templates: $tmpl(chad-ops memory-audit)"
+  else
+    ok "workspace persona files filled in"
+  fi
   # binaries
   local drift
   drift=$( (cd "$HERE" && ./chad-deploy.sh --verify 2>/dev/null | grep -oE 'drift=[0-9]+  absent=[0-9]+'))
@@ -1264,6 +1313,7 @@ cmd_recover() {
   cmd_deploy || true
   cmd_bonjour_off     # before gateway restart: stops the ~20s crash loop
   cmd_skills_register # before gateway restart: loads Chad's custom skills
+  cmd_skills_trim     # before gateway restart: unused bundled skills/plugins off
   cmd_mcp_register    # before gateway restart: loads the webui__* MCP tools
   cmd_memory_restore  # before register and restart: LanceDB is not in chad-state
   cmd_memory_register # before gateway restart: lancedb auto-recall/capture
@@ -1301,6 +1351,7 @@ main() {
     gbrain-fix) cmd_gbrain_fix ;;
     restart-shim) cmd_restart_shim ;;
     restart-gateway) cmd_restart_gateway ;;
+    skills-trim) cmd_skills_trim ;;
     creds-sync) cmd_creds_sync ;;
     gh-auth) cmd_gh_auth ;;
     proton-wrap) cmd_proton_wrap ;;
@@ -1314,6 +1365,7 @@ main() {
     chat-prune) cmd_chat_prune ;;
     memory-register) cmd_memory_register ;;
     memory-restore) cmd_memory_restore ;;
+    memory-audit) bash "$HERE/chad-memory-audit.sh" "$@" ;;
     bonjour-off) cmd_bonjour_off ;;
     gbrain-config) cmd_gbrain_config ;;
     skills-register) cmd_skills_register ;;

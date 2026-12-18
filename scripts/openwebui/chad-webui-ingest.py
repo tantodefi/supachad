@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sqlite3
+import shlex
 import subprocess
 import sys
 import time
@@ -48,6 +49,27 @@ PUT_TIMEOUT = int(os.environ.get("PUT_TIMEOUT", "60"))
 # fixed lookback window silently dropped every chat whose push failed: the
 # 2026-10-08..10 sweeps all hit transport errors and those chats aged out.
 STATE_FILE = Path(os.environ.get("WEBUI_INGEST_STATE", HOME / ".nemoclaw/openwebui/webui-ingest-state.json"))
+# Only the operators' chats go into Chad's brain (and from there into the
+# chat-state backup on GitHub). Hosted users' chats stay in OpenWebUI. The list
+# is the shim's own allowlist, CHAD_OPERATOR_ALLOWLIST in the host credentials;
+# CHAD_INGEST_OPERATORS (comma-separated) overrides it. No list = ingest nothing.
+HOST_CREDS = Path(os.environ.get("CHAD_HOST_CREDS", HOME / ".nemoclaw/credentials.json"))
+
+
+def load_operators() -> set[str]:
+    raw = os.environ.get("CHAD_INGEST_OPERATORS")
+    if raw is None:
+        try:
+            raw = json.loads(HOST_CREDS.read_text()).get("CHAD_OPERATOR_ALLOWLIST", "")
+        except (OSError, ValueError, AttributeError):
+            raw = ""
+    items = raw if isinstance(raw, list) else str(raw).split(",")
+    return {str(e).strip().lower() for e in items if str(e).strip()}
+
+
+def operator_rows(rows: list, operators: set[str]) -> list:
+    """Keep only chats whose owner (row[6], the user's email) is an operator."""
+    return [r for r in rows if str(r[6] or "").strip().lower() in operators]
 
 
 def load_state() -> dict[str, float]:
@@ -207,16 +229,30 @@ def render_chat(
     return "\n".join(lines)
 
 
-def push_to_sandbox(slug: str, markdown: str) -> tuple[bool, str]:
-    # gbrain put takes --content <string>; passing megabytes through argv
-    # risks E2BIG. Stream the content to a temp file inside the sandbox
-    # via SSH stdin, then invoke gbrain put against the temp.
-    remote_script = (
-        'set -eu; tmp=$(mktemp); '
+def remote_put_script(slug: str) -> str:
+    """Shell run in the sandbox: content on stdin, written to gbrain at <slug>.
+
+    gbrain refuses to overwrite an existing page without its current revision
+    (revision_required), so a chat that changed after its first copy never
+    updated. Read the revision first and pass it; a new page gets none. A page
+    that changes between the read and the write still fails (and retries next
+    sweep) rather than being overwritten blind.
+    """
+    q = shlex.quote(slug)
+    return (
+        "set -eu; tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; "
         'cat >"$tmp"; '
-        f'gbrain put {slug!r} --content "$(cat \"$tmp\")"; '
-        'rm -f "$tmp"'
+        f"rev=$(gbrain get {q} --json 2>/dev/null | python3 -c "
+        "'import json,sys; print(json.load(sys.stdin).get(\"revision\") or \"\")' 2>/dev/null || true); "
+        f'gbrain put {q} --reason "OpenWebUI chat ingest" '
+        '${rev:+--expected-revision "$rev"} <"$tmp"'
     )
+
+
+def push_to_sandbox(slug: str, markdown: str) -> tuple[bool, str]:
+    # Content goes through SSH stdin to a temp file in the sandbox and into
+    # gbrain put on stdin, never argv (megabytes there risk E2BIG).
+    remote_script = remote_put_script(slug)
     try:
         result = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", SSH_HOST, remote_script],
@@ -282,6 +318,13 @@ def main() -> None:
         "WHERE c.archived = 0 ORDER BY c.updated_at DESC",
     ).fetchall()
     con.close()
+    operators = load_operators()
+    if not operators:
+        log("no operator allowlist (CHAD_OPERATOR_ALLOWLIST) — ingesting nothing")
+        return
+    total = len(all_rows)
+    all_rows = operator_rows(all_rows, operators)
+    log(f"operators only: {len(all_rows)} of {total} chats belong to {len(operators)} operators")
     # Pending = never pushed, or changed since the last successful push. With
     # no state yet, fall back to the lookback window so a first run on a big
     # instance doesn't replay years of chats (set LOOKBACK_HOURS=0 for all).

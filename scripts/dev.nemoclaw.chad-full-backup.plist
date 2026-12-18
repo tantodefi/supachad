@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Weekly full Chad sandbox backup to the Mac, then a scratch restore test.
+     Sunday 05:41 Mac time (CST, 11:41 UTC): the gbrain copy window, away from the 6-hourly chad-state push.
+     Install: cp to ~/Library/LaunchAgents/ && launchctl load -w <that path> -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.nemoclaw.chad-full-backup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/r/.nemoclaw/source/scripts/chad-full-backup.sh</string>
+    <string>weekly</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>StartCalendarInterval</key>
+  <dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>5</integer><key>Minute</key><integer>41</integer></dict>
+  <key>StandardOutPath</key><string>/Users/r/Library/Logs/chad-full-backup.log</string>
+  <key>StandardErrorPath</key><string>/Users/r/Library/Logs/chad-full-backup.log</string>
+</dict>
+</plist>
