@@ -241,5 +241,75 @@ def _main() -> int:
     return 1 if failures else 0
 
 
+
+# --- per-account daily spending cap (daily_spend_cap) ---------------------------
+
+def test_spend_cap_off_by_default():
+    with tempfile.TemporaryDirectory() as d:
+        mod = _fresh_module(os.path.join(d, "s.json"))
+        mod._is_premium = lambda email: True
+        f = mod.Filter()
+        assert f.valves.daily_spend_cap == 0
+        for _ in range(500):  # premium stays unlimited while the cap is off
+            _run(f.inlet({"model": "chad-lite"}, __user__={"id": "u1", "email": "p@b.co"}))
+
+
+def test_spend_cap_blocks_premium_at_ceiling():
+    with tempfile.TemporaryDirectory() as d:
+        mod = _fresh_module(os.path.join(d, "s.json"))
+        mod._is_premium = lambda email: True
+        f = mod.Filter()
+        f.valves.daily_spend_cap = 3
+        for _ in range(3):
+            _run(f.inlet({"model": "chad-lite"}, __user__={"id": "u1", "email": "p@b.co"}))
+        try:
+            _run(f.inlet({"model": "chad-lite"}, __user__={"id": "u1", "email": "p@b.co"}))
+            assert False, "expected the spending cap to block the 4th message"
+        except Exception as e:
+            assert "3 messages" in str(e)
+        # another account is unaffected
+        _run(f.inlet({"model": "chad-lite"}, __user__={"id": "u2", "email": "q@b.co"}))
+
+
+def test_spend_cap_blocks_before_a_credit_is_spent():
+    with tempfile.TemporaryDirectory() as d:
+        mod = _fresh_module(os.path.join(d, "s.json"))
+        mod._CREDITS_SECRET = "secret"
+        spent = []
+        mod._consume_credit = lambda email, amount=1: spent.append(email) or ("ok", 99)
+        f = mod.Filter()
+        f.valves.daily_spend_cap = 2
+        for _ in range(2):
+            _run(f.inlet({"model": "nemotron"}, __user__={"id": "u1", "email": "a@b.co"}))
+        try:
+            _run(f.inlet({"model": "nemotron"}, __user__={"id": "u1", "email": "a@b.co"}))
+            assert False, "expected the spending cap to block"
+        except Exception:
+            pass
+        assert len(spent) == 2, "a capped message must not consume a credit"
+
+
+def test_spend_cap_skips_admins_and_exempt_models():
+    with tempfile.TemporaryDirectory() as d:
+        mod = _fresh_module(os.path.join(d, "s.json"))
+        f = mod.Filter()
+        f.valves.daily_spend_cap = 1
+        for _ in range(3):
+            _run(f.inlet({"model": "nemotron"}, __user__={"id": "a", "role": "admin"}))
+            _run(f.inlet({"model": "chad"}, __user__={"id": "u1", "email": "a@b.co"}))
+
+
+def test_spend_cap_resets_on_a_new_day():
+    with tempfile.TemporaryDirectory() as d:
+        mod = _fresh_module(os.path.join(d, "s.json"))
+        mod._is_premium = lambda email: True
+        f = mod.Filter()
+        f.valves.daily_spend_cap = 1
+        mod._today = lambda: "2026-12-17"
+        _run(f.inlet({"model": "chad-lite"}, __user__={"id": "u1", "email": "p@b.co"}))
+        mod._today = lambda: "2026-12-18"
+        _run(f.inlet({"model": "chad-lite"}, __user__={"id": "u1", "email": "p@b.co"}))
+
+
 if __name__ == "__main__":
     raise SystemExit(_main())
