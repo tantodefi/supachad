@@ -31,6 +31,7 @@ run "gateway convergence respawn" bash "$here/test_gateway_convergence_respawn.s
 run "gbrain runtime pins" bash "$here/test_chad_runtime_bins.sh"
 run "memory-lancedb register" bash "$here/test_chad_memory_register.sh"
 run "memory backups" bash "$here/test_chad_memory_backup.sh"
+run "full backup paths" bash "$here/test_chad_full_backup_paths.sh"
 run "memory backup manifest" node --test "$here/chad-memory/lancedb-manifest.test.mts"
 run "memory and context audit" bash "$here/test_chad_memory_audit.sh"
 run "container exec" bash "$here/test_chad_ops_container_exec.sh"
