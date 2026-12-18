@@ -48,6 +48,27 @@ PUT_TIMEOUT = int(os.environ.get("PUT_TIMEOUT", "60"))
 # fixed lookback window silently dropped every chat whose push failed: the
 # 2026-10-08..10 sweeps all hit transport errors and those chats aged out.
 STATE_FILE = Path(os.environ.get("WEBUI_INGEST_STATE", HOME / ".nemoclaw/openwebui/webui-ingest-state.json"))
+# Only the operators' chats go into Chad's brain (and from there into the
+# chat-state backup on GitHub). Hosted users' chats stay in OpenWebUI. The list
+# is the shim's own allowlist, CHAD_OPERATOR_ALLOWLIST in the host credentials;
+# CHAD_INGEST_OPERATORS (comma-separated) overrides it. No list = ingest nothing.
+HOST_CREDS = Path(os.environ.get("CHAD_HOST_CREDS", HOME / ".nemoclaw/credentials.json"))
+
+
+def load_operators() -> set[str]:
+    raw = os.environ.get("CHAD_INGEST_OPERATORS")
+    if raw is None:
+        try:
+            raw = json.loads(HOST_CREDS.read_text()).get("CHAD_OPERATOR_ALLOWLIST", "")
+        except (OSError, ValueError, AttributeError):
+            raw = ""
+    items = raw if isinstance(raw, list) else str(raw).split(",")
+    return {str(e).strip().lower() for e in items if str(e).strip()}
+
+
+def operator_rows(rows: list, operators: set[str]) -> list:
+    """Keep only chats whose owner (row[6], the user's email) is an operator."""
+    return [r for r in rows if str(r[6] or "").strip().lower() in operators]
 
 
 def load_state() -> dict[str, float]:
@@ -282,6 +303,13 @@ def main() -> None:
         "WHERE c.archived = 0 ORDER BY c.updated_at DESC",
     ).fetchall()
     con.close()
+    operators = load_operators()
+    if not operators:
+        log("no operator allowlist (CHAD_OPERATOR_ALLOWLIST) — ingesting nothing")
+        return
+    total = len(all_rows)
+    all_rows = operator_rows(all_rows, operators)
+    log(f"operators only: {len(all_rows)} of {total} chats belong to {len(operators)} operators")
     # Pending = never pushed, or changed since the last successful push. With
     # no state yet, fall back to the lookback window so a first run on a big
     # instance doesn't replay years of chats (set LOOKBACK_HOURS=0 for all).
