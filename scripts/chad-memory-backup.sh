@@ -33,6 +33,7 @@ RECIPIENT_FILE="${CHAD_MEMORY_BACKUP_RECIPIENT:-$ROOT/age-recipient.txt}"
 OPENCLAW_JSON=/sandbox/.openclaw/openclaw.json
 GBRAIN_DIR=/sandbox/.gbrain
 LANCEDB_MODULE_DIRS="/usr/local/lib/chad-plugins/memory-lancedb /sandbox/.openclaw/plugin-runtimes/memory-lancedb /sandbox/.openclaw/plugin-runtime-deps"
+LANCEDB_RUNTIME_DIRS="/usr/local/lib/chad-plugins/memory-lancedb /usr/local/lib/node_modules/openclaw/dist/extensions/memory-lancedb /sandbox/.openclaw/plugin-runtimes/memory-lancedb"
 # Retention (docs/design/chad-memory-backup-plan.md#retention).
 KEEP_HOURLY="${KEEP_HOURLY:-48}" KEEP_DAILY="${KEEP_DAILY:-30}" KEEP_MONTHLY="${KEEP_MONTHLY:-12}"
 KEEP_GBRAIN_WEEKLY="${KEEP_GBRAIN_WEEKLY:-8}"
@@ -80,8 +81,13 @@ lancedb_path() {
   echo "$p"
 }
 
+# The @lancedb/lancedb package if one is installed; otherwise the plugin's own
+# lancedb-runtime.js, which is how newer openclaw images ship LanceDB.
 lancedb_module() {
-  px "find $LANCEDB_MODULE_DIRS -maxdepth 7 -type d -path '*/node_modules/@lancedb/lancedb' 2>/dev/null | head -1" 2>/dev/null | tail -1
+  local m
+  m=$(px "find $LANCEDB_MODULE_DIRS -maxdepth 7 -type d -path '*/node_modules/@lancedb/lancedb' 2>/dev/null | head -1" 2>/dev/null | tail -1)
+  [ -n "$m" ] || m=$(px "find $LANCEDB_RUNTIME_DIRS -maxdepth 5 -type f -path '*memory-lancedb*' -name lancedb-runtime.js 2>/dev/null | head -1" 2>/dev/null | tail -1)
+  echo "$m"
 }
 
 # Fingerprint: every file's path and size. A new LanceDB version adds files.
