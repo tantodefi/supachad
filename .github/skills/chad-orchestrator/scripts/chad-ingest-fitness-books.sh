@@ -20,7 +20,7 @@
 #
 # The script uses the archive.org metadata API to locate the OCR text file
 # for each item, downloads it, chunks it into ~1500-char pages, and calls
-# `gbrain put-page` for each chunk. Re-running is safe — gbrain put-page is
+# `gbrain put --force` for each chunk. Re-running is safe — it is
 # idempotent on title.
 
 set -euo pipefail
@@ -196,7 +196,7 @@ for i, chunk in enumerate(chunks, 1):
         + chunk
     )
     result = subprocess.run(
-        ["gbrain", "put", slug, "--content", content],
+        ["gbrain", "put", slug, "--force", "--content", content],
         capture_output=True, text=True
     )
     if result.returncode != 0:

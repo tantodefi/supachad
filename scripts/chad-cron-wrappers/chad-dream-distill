@@ -245,7 +245,9 @@ def write_outputs(slug, store):
     with open(ctx_path, "w", encoding="utf-8") as fh:
         fh.write(md)
     page = f"---\ntype: person\ntitle: {slug} — distilled context\n---\n\n{md}\nSee [{slug}](people/{slug}).\n"
-    pr = run(["gbrain", "put", f"people/{slug}-context", "--content", page], timeout=120)
+    # --force: the store above is the source of truth; gbrain >= 0.60 otherwise
+    # refuses to replace the page it wrote last time (revision_required).
+    pr = run(["gbrain", "put", f"people/{slug}-context", "--force"], input=page, timeout=120)
     if pr.returncode != 0:
         log(f"gbrain put people/{slug}-context failed: {pr.stderr[-200:]}")
 

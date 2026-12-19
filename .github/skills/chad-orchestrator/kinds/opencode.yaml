@@ -49,8 +49,8 @@ prompt_template: |
 
   ## Step 2 — Store non-obvious findings (optional)
   If you discovered something the next sub-agent shouldn't have to
-  re-discover, store it: `gbrain put-page --title "..." --content "..."
-  --tags opencode,<topic>`.
+  re-discover, store it: `gbrain put opencode/<topic>-<short-slug> --content "# <title> ..."`.
+  It fails if that page exists: pick another slug, never --force.
 
   ## Output (last non-empty stdout line MUST be JSON)
   {"status": "done"|"failed", "summary": "...", "files_changed": []}

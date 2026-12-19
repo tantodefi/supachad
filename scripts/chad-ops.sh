@@ -36,6 +36,7 @@
 #   chad-ops cron-reload    Re-register crons from the restored jobs.json
 #   chad-ops autorecover    (launchd) run recover only if the sandbox was wiped
 #   chad-ops embed-backfill Backfill gbrain embeddings (bg) after a restore
+#   chad-ops brain-restore  gbrain from the Mac's cold copy, if the brain is empty
 #   chad-ops memory-restore LanceDB memories from the Mac backup, if the sandbox table is empty
 #   chad-ops memory-audit   Read-only: startup files (size, stock templates), LanceDB rows, duplicate gbrain books, unused skills ("skills --apply" turns those off)
 #   chad-ops chat-prune     Drop chat/<id> brain pages for chats deleted in OpenWebUI
@@ -654,6 +655,13 @@ cmd_restore_data() {
     return 0
   fi
   warn "overwrites pod workspace state from the chad-state backup"
+  # A wiped pod has the restore script baked into its image, months old: on
+  # 2026-12-19 that copy failed to import the brain, hid why, and exited 0.
+  # Only these two: a full deploy before the restore would be overwritten by it.
+  local f
+  for f in scripts/sandbox-bin/gbrain-wrapper.sh scripts/chad-restore-from-github.sh; do
+    cmd_deploy --file "$f" >/dev/null || warn "could not push $f — the image's older copy will run"
+  done
   local out rc
   # shellcheck disable=SC2016 # expands in the sandbox
   out=$(sshp 'chad-restore-from-github >/tmp/chad-restore.log 2>&1; rc=$?; tail -20 /tmp/chad-restore.log; echo "restore-rc=$rc"')
@@ -789,6 +797,18 @@ cmd_memory_restore() {
     ok "${out##*\] }"
   else
     warn "${out##*\] } (continuing)"
+  fi
+}
+
+cmd_brain_restore() {
+  step "brain-restore (gbrain cold copy from ~/.nemoclaw/backups/memory when the brain is still empty)"
+  local out
+  if out=$(CHAD_SANDBOX_MODE="$SANDBOX_MODE" CHAD_SANDBOX_CONTAINER="$SANDBOX_CONTAINER" \
+    CHAD_DOCKER_HOST="$DOCKER_HOST" CHAD_K8S_NS="$K8S_NS" CHAD_POD="$POD" \
+    bash "$HERE/chad-memory-backup.sh" restore-gbrain --if-empty 2>&1); then
+    ok "${out##*\] }"
+  else
+    bad "${out##*\] }"
   fi
 }
 
@@ -949,6 +969,16 @@ cmd_doctor() {
   else
     ok "gbrain: $gh · $gpages pages · ${gcov}% embedded"
   fi
+  # nightly workspace → brain sync: it failed for 8 of 9 pages from 2026-11-25
+  # to 2026-12-19 and only the memory journal said so. Last run, today or yesterday.
+  local nsync
+  # shellcheck disable=SC2016 # expands in the sandbox
+  nsync=$(sshp 'cd /sandbox/.openclaw/workspace/memory 2>/dev/null && for d in "$(date -u +%F)" "$(date -u -d yesterday +%F)"; do grep -q "^## Brain maintenance" "$d.md" 2>/dev/null || continue; awk "/^## Brain maintenance/{n=0} /^  FAILED: /{n++} END{print \"failed=\" n+0}" "$d.md"; break; done')
+  case "$nsync" in
+    *failed=0*) ok "nightly brain sync: last run wrote every page" ;;
+    *failed=*) bad "nightly brain sync: ${nsync##*failed=} page(s) not written in the last run (chad-gbrain-dream)" ;;
+    *) warn "nightly brain sync: no run today or yesterday (gbrain-dream cron)" ;;
+  esac
   # long-term memory backups (scripts/chad-memory-backup.sh)
   local mb
   if mb=$(bash "$HERE/chad-memory-backup.sh" status 2>&1); then
@@ -1307,6 +1337,7 @@ cmd_recover() {
   # The deploy after restore still wins over stale restored bin/.
   [ "$SANDBOX_MODE" = container ] && { cmd_deploy || true; }
   cmd_restore_data
+  cmd_brain_restore   # only if the chad-state import left the brain empty
   cmd_restore_runtime # small config files restore-data skips when the brain survived
   # No gbrain-dims here: the current embedder (nemotron-3.5-embed-1b) uses 1536,
   # and forcing vector(2048) would break it.
@@ -1365,6 +1396,7 @@ main() {
     chat-prune) cmd_chat_prune ;;
     memory-register) cmd_memory_register ;;
     memory-restore) cmd_memory_restore ;;
+    brain-restore) cmd_brain_restore ;;
     memory-audit) bash "$HERE/chad-memory-audit.sh" "$@" ;;
     bonjour-off) cmd_bonjour_off ;;
     gbrain-config) cmd_gbrain_config ;;

@@ -52,17 +52,14 @@ network policy preset under `nemoclaw-blueprint/policies/presets/`.
 
 ## GBrain Integration
 
-All `openclaw-agent` kinds (`researcher`, `writer`, `reviewer`) inherit
-the gbrain MCP server because it is registered persistently in the
-sandbox's `openclaw.json` by `chad-setup.sh`:
+Every kind reaches gbrain through its CLI (`gbrain query`, `gbrain get`,
+`gbrain put`). It is deliberately **not** an MCP server: the brain is a
+single-process PGLite database, and an always-on `gbrain serve` would hold its
+lock and block the nightly jobs. Never run `gbrain serve` or register it with
+`openclaw mcp set`; `chad-setup.sh` removes that entry. Each CLI call takes the
+lock for about half a second.
 
-```bash
-openclaw mcp set gbrain '{"command":"gbrain","args":["serve"]}'
-```
-
-Every `openclaw agent` invocation thereafter has the gbrain MCP tools
-(`mcp_gbrain_search`, `mcp_gbrain_put_page`, …) available with no
-spawn-time flags required. `chad-spawn` now invokes:
+`chad-spawn` invokes:
 
 ```bash
 env HOME=/sandbox \
@@ -71,14 +68,9 @@ env HOME=/sandbox \
     -m "<prompt>"
 ```
 
-The `--mcp-server` flag is **not** supported in openclaw 2026.4.x —
-gbrain lives in `openclaw.json` instead, and `--local` was dropped at
-the same time. The `brain` kind uses the gbrain CLI directly (no
-inference required for pure recall tasks).
-
 **Brain-first rule**: `researcher`, `coder`, and `reviewer` prompts all
 instruct the sub-agent to run `gbrain query` *before* any external API
-call. Findings are stored back with `gbrain put-page` so the next spawn
+call. Findings are stored back with `gbrain put <slug>` so the next spawn
 doesn't pay the same research cost twice.
 
 ## GStack Workflow Skills

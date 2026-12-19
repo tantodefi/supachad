@@ -153,4 +153,59 @@ order=$(sed -n '/^cmd_recover() {/,/^}/p' "$here/chad-ops.sh" | grep -nE '^  cmd
 read -r first second <<<"$order"
 check "recover: memory-restore runs before memory-register" "$([ "${first:-0}" -lt "${second:-0}" ] && echo yes || echo no)" yes
 
+# ── restore-gbrain, with the pod's flock/timeout/gbrain stubbed ──
+rm -rf "$ROOT/gbrain" "$SB/.gbrain" "$ROOT/lancedb"
+mkdir -p "$tmp/bin" "$SB/.gbrain/brain.pglite"
+# shellcheck disable=SC2016 # expands in the stub
+printf '#!/bin/sh\n[ "$1" = -w ] && shift 2\nshift\nexec "$@"\n' >"$tmp/bin/flock"
+printf '#!/bin/sh\nshift\nexec "$@"\n' >"$tmp/bin/timeout"
+cat >"$tmp/bin/gbrain" <<EOF
+#!/bin/sh
+echo "Pages:     \$(cat "$SB/.gbrain/brain.pglite/pages" 2>/dev/null || echo \${NOPAGES:-0})"
+EOF
+chmod +x "$tmp"/bin/*
+oldpath="$PATH"
+PATH="$tmp/bin:$PATH"
+echo '{"engine":"pglite","database_path":"/x","keep":1}' >"$SB/.gbrain/config.json"
+
+check "an empty brain is not kept as a snapshot" "$(cmd_gbrain && echo kept || echo refused)" refused
+check "and leaves nothing behind" "$(find "$ROOT/gbrain" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" 0
+
+mksnap() { # name pages
+  mkdir -p "$ROOT/gbrain/$1" "$tmp/s/brain.pglite"
+  echo "$2" >"$tmp/s/brain.pglite/pages"
+  tar czf "$ROOT/gbrain/$1/gbrain.tar.gz" -C "$tmp/s" brain.pglite
+  write_manifest "$ROOT/gbrain/$1" gbrain pages="$2" tar_sha256="\"$(sha "$ROOT/gbrain/$1/gbrain.tar.gz")\""
+}
+mksnap 20261201T000000Z 7
+mksnap 20261208T000000Z 0
+cmd_restore_gbrain --if-empty
+check "the newest snapshot with pages is restored" "$(cat "$SB/.gbrain/brain.pglite/pages" 2>/dev/null)" 7
+check "the brain it replaced is kept" "$(find "$SB/.gbrain" -maxdepth 1 -name 'brain.pglite.pre-restore-*' | wc -l | tr -d ' ')" 1
+check "config.json names the embedder and keeps other keys" \
+  "$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["embedding_model"], c["embedding_dimensions"], c["keep"])' "$SB/.gbrain/config.json")" \
+  "nvidia:nvidia/nemotron-3.5-embed-1b 1536 1"
+check "no staging folder is left" "$(find "$SB/.gbrain" -maxdepth 1 -name '.restore.*' | wc -l | tr -d ' ')" 0
+
+echo 9 >"$SB/.gbrain/brain.pglite/pages"
+cmd_restore_gbrain --if-empty
+check "a brain with pages is left alone" "$(cat "$SB/.gbrain/brain.pglite/pages")" 9
+rm "$SB/.gbrain/brain.pglite/pages"
+check "an unreadable page count is left alone" "$(NOPAGES=x cmd_restore_gbrain --if-empty && echo restored || echo refused)" refused
+echo junk >>"$ROOT/gbrain/20261201T000000Z/gbrain.tar.gz"
+check "a snapshot that fails its hash is refused" "$(cmd_restore_gbrain --if-empty && echo restored || echo refused)" refused
+PATH="$oldpath"
+
+# ── restore-lancedb on a wiped openclaw.json, which has no dbPath yet ──
+rm -rf "$SB/.openclaw-data/memory"
+echo '{"plugins":{}}' >"$SB/.openclaw/openclaw.json"
+mkdir -p "$tmp/l/lancedb" "$ROOT/lancedb/20261201T000000Z"
+echo rows >"$tmp/l/lancedb/x"
+tar czf "$ROOT/lancedb/20261201T000000Z/lancedb.tar.gz" -C "$tmp/l" lancedb
+write_manifest "$ROOT/lancedb/20261201T000000Z" lancedb top='"lancedb"' tar_sha256="\"$(sha "$ROOT/lancedb/20261201T000000Z/lancedb.tar.gz")\""
+cmd_restore_lancedb --if-empty
+check "LanceDB is restored to the default path" "$(cat "$SB/.openclaw-data/memory/lancedb/x" 2>/dev/null)" rows
+echo '{"dbPath":"/sandbox/../etc"}' >"$SB/.openclaw/openclaw.json"
+check "an unsafe dbPath is still refused" "$(cmd_restore_lancedb --if-empty && echo restored || echo refused)" refused
+
 exit "$fail"
