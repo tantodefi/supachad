@@ -192,6 +192,12 @@ cmd_restore_gbrain --if-empty
 check "a brain with pages is left alone" "$(cat "$SB/.gbrain/brain.pglite/pages")" 9
 rm "$SB/.gbrain/brain.pglite/pages"
 check "an unreadable page count is left alone" "$(NOPAGES=x cmd_restore_gbrain --if-empty && echo restored || echo refused)" refused
+# GitHub unreachable during recover: nothing ran gbrain init, so there is no brain.
+rm -rf "$SB/.gbrain"
+NOPAGES=x cmd_restore_gbrain --if-empty
+check "a missing brain is restored too" "$(cat "$SB/.gbrain/brain.pglite/pages" 2>/dev/null)" 7
+check "and its config names the embedder" "$(grep -c nemotron-3.5-embed-1b "$SB/.gbrain/config.json" 2>/dev/null)" 1
+rm -f "$SB/.gbrain/brain.pglite/pages"
 echo junk >>"$ROOT/gbrain/20261201T000000Z/gbrain.tar.gz"
 check "a snapshot that fails its hash is refused" "$(cmd_restore_gbrain --if-empty && echo restored || echo refused)" refused
 PATH="$oldpath"

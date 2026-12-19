@@ -444,6 +444,11 @@ cmd_restore_gbrain() {
   done
   if [ -n "$if_empty" ]; then
     pages=$(gbrain_pages)
+    # No brain at all counts as empty: when GitHub is unreachable, recover's
+    # import never runs `gbrain init`. An unreachable pod prints nothing here.
+    if [[ ! "$pages" =~ ^[0-9]+$ ]] && [ "$(px "[ -e $GBRAIN_DIR/brain.pglite ] || echo absent" 2>/dev/null)" = absent ]; then
+      pages=0
+    fi
     [[ "$pages" =~ ^[0-9]+$ ]] || {
       warn "restore: cannot read gbrain's page count — left as is"
       return 1
@@ -473,7 +478,7 @@ cmd_restore_gbrain() {
   ts=$(stamp)
   # Unpack beside the live brain, then swap under gbrain's owner lock. The old
   # brain is renamed, never deleted.
-  if ! pxi "set -e; umask 077; cd $GBRAIN_DIR; t=\$(mktemp -d .restore.XXXXXX); tar xzf - -C \"\$t\"; [ -d \"\$t/brain.pglite\" ]
+  if ! pxi "set -e; umask 077; mkdir -p $GBRAIN_DIR; cd $GBRAIN_DIR; t=\$(mktemp -d .restore.XXXXXX); tar xzf - -C \"\$t\"; [ -d \"\$t/brain.pglite\" ]
 for p in \$(pgrep -f '^[^ ]*gbrain-bin .*serve' || true); do kill \"\$p\" 2>/dev/null || true; done
 T=\"\$t\" flock -w 120 brain.pglite.gbrain-owner.lock sh -c 'set -e
 if [ -e brain.pglite ]; then mv brain.pglite brain.pglite.pre-restore-$ts; fi
