@@ -9,7 +9,7 @@
 #
 # Steps:
 #   1. Ensure today's memory file exists
-#   2. Sync workspace docs into the brain (parallel `gbrain put`)
+#   2. Sync workspace docs into the brain (`gbrain put`, one at a time)
 #   3. gbrain embed --stale (vectorize new content)
 #   4. gbrain extract links --source db
 #   5. gbrain extract timeline --source db
@@ -17,9 +17,8 @@
 #   7. Append "## Brain maintenance" summary to today's memory file
 #
 # Designed to finish in well under 60s so the embedded model's exec tool
-# returns a "completed" status (not "still running"). All gbrain put calls
-# run in parallel; each is hard-capped via `timeout` so a slow embedding
-# call can't hang the whole job.
+# returns a "completed" status (not "still running"). Each gbrain put is
+# hard-capped via `timeout` so a slow embedding call can't hang the whole job.
 
 set -uo pipefail
 
@@ -29,21 +28,23 @@ LOG="$(mktemp)"
 RESULTS="$(mktemp -d)"
 TS="$(date -u +%FT%TZ)"
 PUT_TIMEOUT=20
+# Logs of the detached chain at the end. Set here because the stale-embeddings
+# note below names EMBED_LOG.
+TS_TAG="$(date -u +%Y%m%dT%H%M%SZ)"
+DISTILL_LOG="/tmp/chad-dream-distill-${TS_TAG}.log"
+EMBED_LOG="/tmp/chad-gbrain-embed-${TS_TAG}.log"
+LINK_LOG="/tmp/chad-gbrain-extract-links-${TS_TAG}.log"
 
-put_doc_async() {
-  local name="$1"
-  local src="${WORKSPACE}/${name}.md"
-  local slug
-  slug="system/$(echo "$name" | tr '[:upper:]' '[:lower:]')"
-  local result_file="${RESULTS}/${name}"
-  if [ ! -f "$src" ]; then
-    echo "skipped (missing): ${slug}" >"$result_file"
-    return 0
-  fi
-  if timeout "$PUT_TIMEOUT" gbrain put "$slug" --content "$(cat "$src")" >>"$LOG" 2>&1; then
-    echo "ok: ${slug}" >"$result_file"
+# The workspace file is the source of truth for these pages, so overwrite the
+# brain's copy. gbrain >= 0.60 refuses to replace an existing page without
+# --force or its current revision (revision_required): every nightly sync of
+# system/* failed from 2026-11-25 to 2026-12-19. stdin, not argv: one argument
+# is limited to 128 KB, which a day's event log can pass.
+put_file() { # result-name slug file
+  if timeout "$PUT_TIMEOUT" gbrain put "$2" --force --reason "nightly workspace sync" <"$3" >>"$LOG" 2>&1; then
+    echo "ok: $2" >"${RESULTS}/$1"
   else
-    echo "FAILED: ${slug}" >"$result_file"
+    echo "FAILED: $2" >"${RESULTS}/$1"
   fi
 }
 
@@ -57,38 +58,31 @@ run_step() {
   fi
 }
 
-# Fire off all workspace puts in parallel.
+# One at a time: every gbrain command loads the whole database (~390 MB), and
+# only one can hold PGLite's lock, so running them in parallel cost up to 10x
+# the memory and finished no sooner.
 for doc in SOUL USER AGENTS MEMORY HEARTBEAT TOOLS EMAIL-POLICY IDENTITY; do
-  put_doc_async "$doc" &
+  slug="system/$(echo "$doc" | tr '[:upper:]' '[:lower:]')"
+  if [ -f "${WORKSPACE}/${doc}.md" ]; then
+    put_file "$doc" "$slug" "${WORKSPACE}/${doc}.md"
+  else
+    echo "skipped (missing): ${slug}" >"${RESULTS}/${doc}"
+  fi
 done
 
-# Today's memory log (read its current content before any wrapper-write happens below).
+# Today's memory log (read before this wrapper appends to it below).
 today="$(basename "$MEMORY_FILE" .md)"
-(
-  if timeout "$PUT_TIMEOUT" gbrain put "memory/${today}" --content "$(cat "$MEMORY_FILE")" >>"$LOG" 2>&1; then
-    echo "ok: memory/${today}" >"${RESULTS}/__memory"
-  else
-    echo "FAILED: memory/${today}" >"${RESULTS}/__memory"
-  fi
-) &
+put_file __memory "memory/${today}" "$MEMORY_FILE"
 
 # Today's structured event log — a parallel JSONL stream of cron + agent
 # actions. Ingesting it as its own brain page keeps the events/<date> slug
 # queryable independently of the human journal.
 EVENTS_FILE="${WORKSPACE}/memory/events-${today}.jsonl"
-(
-  if [ -s "$EVENTS_FILE" ]; then
-    if timeout "$PUT_TIMEOUT" gbrain put "events/${today}" --content "$(cat "$EVENTS_FILE")" >>"$LOG" 2>&1; then
-      echo "ok: events/${today}" >"${RESULTS}/__events"
-    else
-      echo "FAILED: events/${today}" >"${RESULTS}/__events"
-    fi
-  else
-    echo "skipped (no events): events/${today}" >"${RESULTS}/__events"
-  fi
-) &
-
-wait
+if [ -s "$EVENTS_FILE" ]; then
+  put_file __events "events/${today}" "$EVENTS_FILE"
+else
+  echo "skipped (no events): events/${today}" >"${RESULTS}/__events"
+fi
 
 {
   echo ""
@@ -229,13 +223,9 @@ fi
 # extract links is LLM-driven (60s+). They write their own logs and the
 # next dream cycle picks up wherever they left off. nohup + disown so they
 # survive shell exit.
-TS_TAG="$(date -u +%Y%m%dT%H%M%SZ)"
 # chad-dream-distill (LLM: chats → per-operator context, see its header) runs
 # first in the SAME detached chain, so the three never contend for the lock and
 # the embed pass picks up the people/<slug>-context pages it writes.
-DISTILL_LOG="/tmp/chad-dream-distill-${TS_TAG}.log"
-EMBED_LOG="/tmp/chad-gbrain-embed-${TS_TAG}.log"
-LINK_LOG="/tmp/chad-gbrain-extract-links-${TS_TAG}.log"
 nohup bash -c "timeout 1800 chad-dream-distill >'$DISTILL_LOG' 2>&1; \
   gbrain embed --stale --yes >'$EMBED_LOG' 2>&1; \
   gbrain extract links --source db >'$LINK_LOG' 2>&1" </dev/null >/dev/null 2>&1 &

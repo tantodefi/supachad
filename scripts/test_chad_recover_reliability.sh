@@ -33,8 +33,11 @@ sshp() {
     *chad-restore-from-github*) printf '[restore] Brain import failed (exit 1)\nrestore-rc=%s\n' "$RC" ;;
   esac
 }
+pushed="$tmp/pushed"
+cmd_deploy() { echo "$*" >>"$pushed"; }
 RC=1
 out="$(cmd_restore_data)"
+check "the current restore script replaces the image's first" "$(grep -c 'chad-restore-from-github.sh' "$pushed")" 1
 check "a failed restore is reported as failed" "$(printf '%s\n' "$out" | grep -c '^bad:restore-data failed (exit 1)')" 1
 check "and not as done" "$(printf '%s\n' "$out" | grep -c '^ok:')" 0
 RC=0
@@ -83,6 +86,9 @@ check "a hung recover is stopped" "$([ "$elapsed" -lt 15 ] && echo yes || echo "
 check "and does not finish" "$(grep -c finished "$tmp/run.out")" 0
 check "its lock is released" "$([ -d "$tmp/chad-autorecover.lock" ] && echo held || echo free)" free
 check "exit is by signal" "$rc" 143
+
+# ── the cold copy is tried right after the chad-state import ──
+check "brain-restore follows restore-data" "$(sed -n '/^cmd_recover() {/,/^}/p' "$here/chad-ops.sh" | grep -A1 '^  cmd_restore_data' | grep -c cmd_brain_restore)" 1
 
 # ── chad-restore-from-github keeps gbrain's errors and fails ──
 r="$here/chad-restore-from-github.sh"

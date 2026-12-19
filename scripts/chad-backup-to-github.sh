@@ -289,7 +289,7 @@ done
 # so subsequent runs skip unchanged pages). The serve process holds the PGLite lock, so
 # we stop it briefly, export, then restart it.
 GBRAIN_DATA="${GBRAIN_DATA:-/sandbox/.gbrain}"
-GBRAIN_SERVE_PID="$(pgrep -f 'gbrain.*serve' | head -1 || true)"
+GBRAIN_SERVE_PID="$(pgrep -f '^[^ ]*gbrain-bin .*serve' | head -1 || true)"
 # Every gbrain command loads the whole PGLite database (~740 MB RSS at 2.5k
 # pages); one such export tipped the 8 GB Docker VM into the OOM that wiped the
 # pod on 2026-10-19. The brain only changes when something writes to it (dream,

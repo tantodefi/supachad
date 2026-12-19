@@ -13,6 +13,8 @@
 #   chad-memory-backup.sh status      newest backup ages; exit 1 when one is overdue
 #   chad-memory-backup.sh restore-lancedb [--if-empty] [SNAPSHOT_DIR]
 #                                     put a snapshot back (recover runs it with --if-empty)
+#   chad-memory-backup.sh restore-gbrain [--if-empty] [SNAPSHOT_DIR]
+#                                     same for gbrain; the brain it replaces is kept beside it
 #
 # The pod is read as the sandbox user. Only the LanceDB directory and
 # brain.pglite are copied: never credentials, identity, devices or config. A
@@ -32,6 +34,12 @@ REPO="${CHAD_MEMORY_BACKUP_REPO:-tantodefi/chad-memory-backups}"
 RECIPIENT_FILE="${CHAD_MEMORY_BACKUP_RECIPIENT:-$ROOT/age-recipient.txt}"
 OPENCLAW_JSON=/sandbox/.openclaw/openclaw.json
 GBRAIN_DIR=/sandbox/.gbrain
+# Where chad-ops memory-register puts LanceDB. recover restores LanceDB before
+# that step has written dbPath to a wiped openclaw.json.
+LANCEDB_DEFAULT_PATH=/sandbox/.openclaw-data/memory/lancedb
+# The embedder the snapshots were made with (chad-restore-from-github sets the
+# same). A wiped sandbox's config.json names none.
+GBRAIN_EMBED_MODEL=nvidia:nvidia/nemotron-3.5-embed-1b GBRAIN_EMBED_DIMS=1536
 LANCEDB_MODULE_DIRS="/usr/local/lib/chad-plugins/memory-lancedb /sandbox/.openclaw/plugin-runtimes/memory-lancedb /sandbox/.openclaw/plugin-runtime-deps"
 LANCEDB_RUNTIME_DIRS="/usr/local/lib/chad-plugins/memory-lancedb /usr/local/lib/node_modules/openclaw/dist/extensions/memory-lancedb /sandbox/.openclaw/plugin-runtimes/memory-lancedb"
 # Retention (docs/design/chad-memory-backup-plan.md#retention).
@@ -187,6 +195,13 @@ exit \$rc" >"$out/gbrain.tar.gz" 2>/dev/null || ! tar_only_under "$out/gbrain.ta
   stats=$(px "timeout 180 gbrain stats 2>/dev/null" 2>/dev/null)
   pages=$(printf '%s\n' "$stats" | awk '/^Pages:/{print $2}')
   chunks=$(printf '%s\n' "$stats" | awk '/^Chunks:/{print $2}')
+  # An empty brain means a wiped sandbox, not a backup: kept as the newest copy
+  # it would be what the next restore picks.
+  if [ "$pages" = 0 ]; then
+    warn "gbrain: the brain is empty (0 pages) — not kept as a snapshot"
+    rm -rf "$out"
+    return 1
+  fi
   write_manifest "$out" gbrain created_at="\"$ts\"" top='"brain.pglite"' \
     tar_sha256="\"$(sha "$out/gbrain.tar.gz")\"" tar_bytes="$(wc -c <"$out/gbrain.tar.gz" | tr -d ' ')" \
     pages="${pages:-null}" chunks="${chunks:-null}"
@@ -364,10 +379,13 @@ cmd_restore_lancedb() {
     case "$1" in --if-empty) if_empty=1 ;; *) snap="$1" ;; esac
     shift
   done
-  db=$(lancedb_path) || {
-    warn "restore: dbPath not found in openclaw.json"
-    return 1
-  }
+  if ! db=$(lancedb_path); then
+    if px "grep -q '\"dbPath\"' '$OPENCLAW_JSON'" 2>/dev/null; then
+      warn "restore: dbPath in openclaw.json is not a plain /sandbox path"
+      return 1
+    fi
+    db=$LANCEDB_DEFAULT_PATH
+  fi
   mod=$(lancedb_module)
   rows=$(lancedb_rows "$mod" "$db")
   if [ -n "$if_empty" ] && [ -n "$rows" ] && [ "$rows" -gt 0 ]; then
@@ -414,6 +432,76 @@ mv \"\$t/$top\" \"\$parent/\$name\"; rmdir \"\$t\"" <"$snap/lancedb.tar.gz" >/de
   log "restore: LanceDB from $(basename "$snap") (rows=${rows:-unknown})"
 }
 
+gbrain_pages() { px "timeout 180 gbrain stats 2>/dev/null" 2>/dev/null | awk '/^Pages:/{print $2}'; }
+
+# Second chance when the import from chad-state fails (2026-12-16, 2026-12-19):
+# the cold copy is at most a week old and needs no import.
+cmd_restore_gbrain() {
+  local if_empty="" snap="" pages want d r ts
+  while [ $# -gt 0 ]; do
+    case "$1" in --if-empty) if_empty=1 ;; *) snap="$1" ;; esac
+    shift
+  done
+  if [ -n "$if_empty" ]; then
+    pages=$(gbrain_pages)
+    [[ "$pages" =~ ^[0-9]+$ ]] || {
+      warn "restore: cannot read gbrain's page count — left as is"
+      return 1
+    }
+    if [ "$pages" -gt 0 ]; then
+      log "restore: gbrain has $pages pages — left as is"
+      return 0
+    fi
+  fi
+  if [ -z "$snap" ]; then # newest snapshot known to hold pages
+    for d in $(find "$ROOT/gbrain" -mindepth 1 -maxdepth 1 -type d -name '20*Z' 2>/dev/null | LC_ALL=C sort -r); do
+      r=$(manifest_get "$d/manifest.json" pages)
+      [[ "$r" =~ ^[0-9]+$ ]] && [ "$r" -gt 0 ] || continue
+      snap="$d"
+      break
+    done
+  fi
+  [ -n "$snap" ] && [ -f "$snap/gbrain.tar.gz" ] || {
+    warn "restore: no gbrain snapshot with pages on this Mac"
+    return 1
+  }
+  if [ "$(sha "$snap/gbrain.tar.gz")" != "$(manifest_get "$snap/manifest.json" tar_sha256)" ] \
+    || ! tar_only_under "$snap/gbrain.tar.gz" brain.pglite; then
+    warn "restore: $(basename "$snap") does not match its manifest, or holds other paths — refused"
+    return 1
+  fi
+  ts=$(stamp)
+  # Unpack beside the live brain, then swap under gbrain's owner lock. The old
+  # brain is renamed, never deleted.
+  if ! pxi "set -e; umask 077; cd $GBRAIN_DIR; t=\$(mktemp -d .restore.XXXXXX); tar xzf - -C \"\$t\"; [ -d \"\$t/brain.pglite\" ]
+for p in \$(pgrep -f '^[^ ]*gbrain-bin .*serve' || true); do kill \"\$p\" 2>/dev/null || true; done
+T=\"\$t\" flock -w 120 brain.pglite.gbrain-owner.lock sh -c 'set -e
+if [ -e brain.pglite ]; then mv brain.pglite brain.pglite.pre-restore-$ts; fi
+mv \"\$T/brain.pglite\" brain.pglite'
+rmdir \"\$t\"
+python3 - <<'PY'
+import json, os
+try:
+    c = json.load(open('config.json'))
+except Exception:
+    c = {}
+c.update(engine='pglite', database_path='$GBRAIN_DIR/brain.pglite',
+         embedding_model='$GBRAIN_EMBED_MODEL', embedding_dimensions=$GBRAIN_EMBED_DIMS)
+json.dump(c, open('config.json.new', 'w'), indent=2)
+os.replace('config.json.new', 'config.json')
+PY" <"$snap/gbrain.tar.gz" >/dev/null 2>&1; then
+    warn "restore: copying gbrain $(basename "$snap") into the sandbox failed"
+    return 1
+  fi
+  want=$(manifest_get "$snap/manifest.json" pages)
+  pages=$(gbrain_pages)
+  if [ "$pages" != "$want" ]; then
+    warn "restore: gbrain $(basename "$snap") restored but reads ${pages:-?} pages, expected ${want:-?}"
+    return 1
+  fi
+  log "restore: gbrain from $(basename "$snap") ($pages pages)"
+}
+
 due() { # state-file minutes
   [ ! -f "$ROOT/state/$1" ] || [ -z "$(find "$ROOT/state/$1" -mmin -"$2" 2>/dev/null)" ]
 }
@@ -451,6 +539,10 @@ case "${1:-}" in
   restore-lancedb)
     shift
     cmd_restore_lancedb "$@"
+    ;;
+  restore-gbrain)
+    shift
+    cmd_restore_gbrain "$@"
     ;;
   *)
     grep '^#   chad-memory-backup.sh' "$0" | sed 's/^# *//'

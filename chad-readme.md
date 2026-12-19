@@ -355,8 +355,8 @@ Hybrid vector + graph knowledge brain running as a local PGLite store at
    symptoms + the toggle-back-on procedure if you ever need MCP for an
    interactive session.
 3. **Kind prompts** — `researcher`, `coder`, `reviewer`, and `fitness`
-   sub-agents are instructed to `mcp_gbrain_search` before any external
-   API call, and to write findings back with `mcp_gbrain_put_page` so the
+   sub-agents are instructed to run `gbrain query` before any external
+   API call, and to write findings back with `gbrain put <slug>` so the
    next spawn doesn't pay the same research cost twice.
 4. **Backup/restore** — `chad-backup-to-github.sh` exports all pages as
    per-page `.md` files (sha-diff-checked). Restore: `gbrain import brain/
@@ -470,7 +470,7 @@ worked example of the brain-first pattern:
   a 1-paragraph overlap, and calls `gbrain put` per chunk.
 - The kind manifest
   [`kinds/fitness.yaml`](.github/skills/chad-orchestrator/kinds/fitness.yaml)
-  instructs the sub-agent to run two `mcp_gbrain_search` calls, build
+  instructs the sub-agent to run two `gbrain query` calls, build
   the answer *only* from retrieved chunks, cite chunk titles, and emit
   a `NOT_FOUND` sentinel if the books don't cover the topic — no
   fallback to general training knowledge, no web search.

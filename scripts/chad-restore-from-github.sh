@@ -153,7 +153,7 @@ if [ -d "$tmp_dir/state/brain" ] && command -v gbrain >/dev/null 2>&1; then
   page_count="$(find "$tmp_dir/state/brain" -name '*.md' | wc -l | tr -d ' ')"
   if [ "$page_count" -gt 0 ]; then
     log "Importing ${page_count} brain pages from chad-state"
-    GBRAIN_SERVE_PID="$(pgrep -f 'gbrain.*serve' | head -1 || true)"
+    GBRAIN_SERVE_PID="$(pgrep -f '^[^ ]*gbrain-bin .*serve' | head -1 || true)"
     if [ -n "$GBRAIN_SERVE_PID" ]; then
       kill "$GBRAIN_SERVE_PID" 2>/dev/null
       for _ in 1 2 3 4 5; do
