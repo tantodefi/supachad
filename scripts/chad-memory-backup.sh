@@ -142,7 +142,13 @@ cmd_lancedb() {
   }
   last=$(cat "$ROOT/state/lancedb.fingerprint" 2>/dev/null)
   if [ "$force" != --force ] && [ "$fp" = "$last" ]; then
-    log "lancedb: unchanged since the last snapshot — skipped"
+    # An empty store never changes either: say so instead of "unchanged"
+    # (2026-12-19 to 12-22 this hid that nothing was being stored).
+    if [ "$(newest_lancedb_rows)" = 0 ]; then
+      log "lancedb: still empty (0 memories) — nothing to snapshot; memory capture is storing nothing"
+    else
+      log "lancedb: unchanged since the last snapshot — skipped"
+    fi
     return 0
   fi
   ts=$(stamp)
@@ -169,6 +175,13 @@ cmd_lancedb() {
 }
 
 newest() { find "$ROOT/$1" -mindepth 1 -maxdepth 1 -type d -name '20*Z' 2>/dev/null | LC_ALL=C sort | tail -1; }
+# newest_lancedb_rows -> rows in the newest LanceDB snapshot: 0 for an empty
+# store (no table counts as 0), empty when the manifest does not say.
+newest_lancedb_rows() {
+  local d
+  d=$(newest lancedb)
+  [ -n "$d" ] && [ -f "$d/manifest.json" ] && manifest_get "$d/manifest.json" lancedb.rows
+}
 age_min() { # minutes since a 20YYMMDDTHHMMSSZ directory name
   local t
   t=$(python3 -c 'import calendar,sys,time; print(calendar.timegm(time.strptime(sys.argv[1], "%Y%m%dT%H%M%SZ")))' "$(basename "$1")" 2>/dev/null) || return 1
@@ -340,7 +353,8 @@ cmd_status() {
     # An unchanged LanceDB is skipped, so judge freshness by the last check too.
     local chk
     chk=$(find "$ROOT/state/lancedb.checked" -mmin -"$MAX_LANCEDB_AGE_MIN" 2>/dev/null)
-    echo "lancedb: newest $(basename "$d") (${m} min ago)$([ -n "$chk" ] && echo ', checked recently')"
+    # Fresh is not healthy: an empty store is backed up on time too.
+    echo "lancedb: newest $(basename "$d") (${m} min ago)$([ -n "$chk" ] && echo ', checked recently')$([ "$(newest_lancedb_rows)" = 0 ] && echo ', EMPTY (0 memories)')"
     [ "$m" -le "$MAX_LANCEDB_AGE_MIN" ] || [ -n "$chk" ] || rc=1
   fi
   d=$(newest gbrain)

@@ -925,6 +925,49 @@ cmd_inbox_prune() {
   "
 }
 
+# embed_verdict HTTP_CODE BODY -> "ok", or "HTTP <code>: <detail>" for a failed
+# embeddings call (NVIDIA puts the reason in .detail, OpenAI in .error.message).
+embed_verdict() {
+  [ "$1" = 200 ] && {
+    echo ok
+    return 0
+  }
+  printf 'HTTP %s: %s\n' "${1:-none}" "$(python3 -c 'import json,sys
+try: b = json.loads(sys.argv[1])
+except ValueError: b = {}
+e = b.get("error")
+print(str(b.get("detail") or (e.get("message") if isinstance(e, dict) else e) or "no detail")[:120])' "$2" 2>/dev/null)"
+  return 1
+}
+
+# memory_embed_probe -> embed_verdict for one call to memory-lancedb's own
+# embedding model, made from the Mac with its NVIDIA key, shaped as the plugin
+# sends it (dimensions, and input_type=query for nemotron-3.5-embed). Without
+# embeddings the plugin can neither store nor recall: on 2026-12-19..22 NVIDIA
+# answered 400 "DEGRADED function cannot be invoked" and LanceDB stayed empty.
+memory_embed_probe() {
+  local cfg model base dims key body out
+  cfg=$(sshp "python3 -c \"import json;e=json.load(open('/sandbox/.openclaw/openclaw.json')).get('plugins',{}).get('entries',{}).get('memory-lancedb',{}).get('config',{}).get('embedding') or {};print(e.get('model',''),e.get('baseUrl',''),e.get('dimensions',''))\"" 2>/dev/null)
+  read -r model base dims <<<"$cfg"
+  [ -n "$model" ] && [ -n "$base" ] || {
+    echo "no memory-lancedb embedding config"
+    return 1
+  }
+  key=$(python3 -c "import json;print(json.load(open('$HOST_CREDS')).get('NVIDIA_API_KEY',''))" 2>/dev/null)
+  [ -n "$key" ] || {
+    echo "no NVIDIA_API_KEY in host creds"
+    return 1
+  }
+  body=$(python3 -c 'import json,sys
+m, d = sys.argv[1], sys.argv[2]
+p = {"model": m, "input": ["doctor probe"]}
+if d.isdigit(): p["dimensions"] = int(d)
+if "nemotron-3.5-embed" in m: p["input_type"] = "query"
+print(json.dumps(p))' "$model" "$dims")
+  out=$(curl -s -m 30 -w '\n%{http_code}' -H "Authorization: Bearer $key" -H 'Content-Type: application/json' "${base%/}/embeddings" -d "$body" 2>/dev/null)
+  embed_verdict "$(printf '%s\n' "$out" | tail -1)" "$(printf '%s\n' "$out" | sed '$d')"
+}
+
 cmd_doctor() {
   step "doctor — Chad health (read-only)"
   # shim
@@ -1001,6 +1044,16 @@ cmd_doctor() {
     ok "memory backups: $(printf '%s' "$mb" | head -2 | tr '\n' ';' | sed 's/;$//')"
   else
     warn "memory backups overdue: $(printf '%s' "$mb" | head -2 | tr '\n' ';' | sed 's/;$//') (launchd dev.nemoclaw.chad-memory-backup)"
+  fi
+  # A fresh backup of an empty store is still no memory: say why it is empty.
+  if printf '%s' "$mb" | grep -q 'EMPTY (0 memories)'; then
+    local emb
+    emb=$(memory_embed_probe)
+    if [ "$emb" = ok ]; then
+      warn "LanceDB holds 0 memories but its embedding model answers — capture is not storing (gateway log: memory-lancedb)"
+    else
+      bad "LanceDB holds 0 memories: its embedding model fails ($emb) — no capture or recall until it answers or the model is switched"
+    fi
   fi
   # startup workspace files: a wipe or onboard can leave OpenClaw's stock templates (scripts/chad-memory-audit.sh)
   local tmpl
