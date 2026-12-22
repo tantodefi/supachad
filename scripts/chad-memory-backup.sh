@@ -83,6 +83,11 @@ safe_path() { [[ "$1" =~ ^/sandbox/[A-Za-z0-9._/-]+$ ]] && [[ "$1" != *..* ]]; }
 # The LanceDB library may sit outside /sandbox (/usr/local/lib/chad-plugins).
 safe_abs() { [[ "$1" =~ ^/[A-Za-z0-9._/@-]+$ ]] && [[ "$1" != *..* ]]; }
 
+# lancedb_embed_model -> memory-lancedb's embedding model in openclaw.json, or nothing.
+lancedb_embed_model() {
+  px "python3 -c 'import json; c = json.load(open(\"$OPENCLAW_JSON\")); print(((c.get(\"plugins\") or {}).get(\"entries\", {}).get(\"memory-lancedb\", {}).get(\"config\", {}).get(\"embedding\") or {}).get(\"model\", \"\"))'" 2>/dev/null | tail -1
+}
+
 lancedb_path() {
   local p
   p=$(px "python3 -c 'import json; c = json.load(open(\"$OPENCLAW_JSON\")); print(c[\"plugins\"][\"entries\"][\"memory-lancedb\"][\"config\"][\"dbPath\"])'" 2>/dev/null | tail -1)
@@ -171,7 +176,8 @@ cmd_lancedb() {
   rows=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("rows", ""))' "$man" 2>/dev/null)
   write_manifest "$out" lancedb created_at="\"$ts\"" db_path="\"$db\"" top="\"$top\"" \
     fingerprint="\"$fp\"" tar_sha256="\"$(sha "$out/lancedb.tar.gz")\"" \
-    tar_bytes="$(wc -c <"$out/lancedb.tar.gz" | tr -d ' ')" lancedb="$man"
+    tar_bytes="$(wc -c <"$out/lancedb.tar.gz" | tr -d ' ')" lancedb="$man" \
+    embedding_model="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] or None))' "$(lancedb_embed_model)")"
   echo "$fp" >"$ROOT/state/lancedb.fingerprint"
   log "lancedb: snapshot $ts ($(wc -c <"$out/lancedb.tar.gz" | tr -d ' ') bytes, rows=${rows:-unknown})"
 }
@@ -427,6 +433,16 @@ cmd_restore_lancedb() {
   }
   if [ "$(sha "$snap/lancedb.tar.gz")" != "$(manifest_get "$snap/manifest.json" tar_sha256)" ]; then
     warn "restore: $(basename "$snap") does not match its manifest hash — refused"
+    return 1
+  fi
+  # Vectors from another embedding model cannot be searched with this one
+  # (2026-12-22: nemotron 2048d -> OpenRouter text-embedding-3-small 1536d).
+  # Snapshots from before then name no model and are let through.
+  local smodel cmodel
+  smodel=$(manifest_get "$snap/manifest.json" embedding_model)
+  cmodel=$(lancedb_embed_model)
+  if [ -n "$smodel" ] && [ -n "$cmodel" ] && [ "$smodel" != "$cmodel" ]; then
+    warn "restore: $(basename "$snap") was embedded with $smodel, the plugin now uses $cmodel — refused"
     return 1
   fi
   top=$(manifest_get "$snap/manifest.json" top)

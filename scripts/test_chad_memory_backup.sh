@@ -269,4 +269,21 @@ check "LanceDB is restored to the default path" "$(cat "$SB/.openclaw-data/memor
 echo '{"dbPath":"/sandbox/../etc"}' >"$SB/.openclaw/openclaw.json"
 check "an unsafe dbPath is still refused" "$(cmd_restore_lancedb --if-empty && echo restored || echo refused)" refused
 
+# ── LanceDB snapshots carry their embedder; a restore refuses another one (2026-12-22) ──
+lj() { printf '{"plugins":{"entries":{"memory-lancedb":{"config":{"dbPath":"/sandbox/.openclaw-data/memory/lancedb","embedding":{"model":"%s"}}}}}}\n' "$1" >"$SB/.openclaw/openclaw.json"; }
+lj openai/text-embedding-3-small
+rm -rf "$ROOT/lancedb" "$ROOT/state/lancedb.fingerprint" "$SB/.openclaw-data/memory"
+mkdir -p "$SB/.openclaw-data/memory/lancedb/memories.lance"
+echo v >"$SB/.openclaw-data/memory/lancedb/memories.lance/x"
+cmd_lancedb >/dev/null
+s1=$(newest lancedb)
+check "a LanceDB snapshot records its embedder" "$(manifest_get "$s1/manifest.json" embedding_model)" openai/text-embedding-3-small
+lj nvidia/nemotron-3.5-embed-1b
+check "a snapshot from another embedder is refused" "$(cmd_restore_lancedb "$s1" && echo restored || echo refused)" refused
+lj openai/text-embedding-3-small
+check "a snapshot from the same embedder is restored" "$(cmd_restore_lancedb "$s1" && echo restored || echo refused)" restored
+write_manifest "$s1" lancedb top='"lancedb"' tar_sha256="\"$(sha "$s1/lancedb.tar.gz")\""
+lj nvidia/nemotron-3.5-embed-1b
+check "a snapshot that names no embedder is let through" "$(cmd_restore_lancedb "$s1" && echo restored || echo refused)" restored
+
 exit "$fail"
