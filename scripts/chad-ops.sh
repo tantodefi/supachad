@@ -470,6 +470,14 @@ MEMORY_RUNTIME_DIR=/usr/local/lib/chad-plugins/memory-lancedb
 MEMORY_PLUGIN_PKG="$MEMORY_RUNTIME_DIR/node_modules/@openclaw/memory-lancedb"
 MEMORY_PLUGIN_VERSION=2026.10.5
 MEMORY_DB_CONTAINER=/sandbox/.openclaw/memory/lancedb
+# memory-lancedb's embedder (pod mode). Since 2026-12-22 OpenRouter's
+# openai/text-embedding-3-small @ 1536, like gbrain: NVIDIA's nemotron-3.5-embed
+# models answer 400 DEGRADED and its other embed models are not found for the
+# account. The key comes from the pod's credentials.json (creds-sync).
+MEMORY_EMBED_MODEL=openai/text-embedding-3-small
+MEMORY_EMBED_BASE=https://openrouter.ai/api/v1
+MEMORY_EMBED_DIMS=1536
+MEMORY_EMBED_KEY=OPENROUTER_API_KEY
 
 memory_runtime_install() {
   if kx "grep -q '\"version\": *\"$MEMORY_PLUGIN_VERSION\"' $MEMORY_PLUGIN_PKG/package.json && test -f $MEMORY_RUNTIME_DIR/node_modules/@lancedb/lancedb-linux-arm64-gnu/lancedb.linux-arm64-gnu.node && echo y" | grep -q y; then
@@ -533,6 +541,7 @@ cmd_memory_register() {
   # rewrites drop plugin entries, like mcp.servers.webui). It takes the exclusive
   # memory slot from memory-core. Off again from 2026-11-23: NVIDIA retired
   # nemotron-3-embed-1b, and gbrain's config no longer holds the API key.
+  # Empty from 2026-12-19: nemotron-3.5-embed-1b DEGRADED; moved to OpenRouter.
   if [ "$SANDBOX_MODE" = container ]; then
     memory_register_container
     return 0
@@ -544,15 +553,15 @@ cmd_memory_register() {
     return 0
   fi
   cur=$(sshp 'python3 -c "import json;p=json.load(open(\"/sandbox/.openclaw/openclaw.json\")).get(\"plugins\",{});e=p.get(\"entries\",{}).get(\"memory-lancedb\",{});c=e.get(\"config\",{});print(e.get(\"enabled\"),(p.get(\"slots\") or {}).get(\"memory\"),bool(c.get(\"autoCapture\")),c.get(\"embedding\",{}).get(\"model\"))"')
-  if [ "$cur" = "True memory-lancedb True nvidia/nemotron-3.5-embed-1b" ]; then
+  if [ "$cur" = "True memory-lancedb True $MEMORY_EMBED_MODEL" ]; then
     ok "memory-lancedb already enabled"
     return 0
   fi
-  out=$(sshp 'python3 - <<"PY"
-import json, os, subprocess
-k = os.environ.get("NVIDIA_API_KEY") or json.load(open("/sandbox/.nemoclaw/credentials.json"))["NVIDIA_API_KEY"]
-cfg = {"embedding": {"apiKey": k, "model": "nvidia/nemotron-3.5-embed-1b",
-       "baseUrl": "https://integrate.api.nvidia.com/v1", "dimensions": 2048},
+  out=$(sshp "python3 - $MEMORY_EMBED_KEY $MEMORY_EMBED_MODEL $MEMORY_EMBED_BASE $MEMORY_EMBED_DIMS "'<<"PY"
+import json, os, subprocess, sys
+kname, model, base, dims = sys.argv[1:5]
+k = os.environ.get(kname) or json.load(open("/sandbox/.nemoclaw/credentials.json"))[kname]
+cfg = {"embedding": {"apiKey": k, "model": model, "baseUrl": base, "dimensions": int(dims)},
        "dbPath": "/sandbox/.openclaw-data/memory/lancedb",
        "autoCapture": True, "autoRecall": True}
 ok = all(subprocess.run(c, capture_output=True).returncode == 0 for c in (
@@ -944,7 +953,7 @@ print(str(b.get("detail") or (e.get("message") if isinstance(e, dict) else e) or
 }
 
 # memory_embed_probe -> embed_verdict for one call to memory-lancedb's own
-# embedding model, made from the Mac with its NVIDIA key, shaped as the plugin
+# embedding model, made from the Mac with that provider's key, shaped as the plugin
 # sends it (dimensions, and input_type=query for nemotron-3.5-embed). Without
 # embeddings the plugin can neither store nor recall: on 2026-12-19..22 NVIDIA
 # answered 400 "DEGRADED function cannot be invoked" and LanceDB stayed empty.
@@ -956,9 +965,11 @@ memory_embed_probe() {
     echo "no memory-lancedb embedding config"
     return 1
   }
-  key=$(python3 -c "import json;print(json.load(open('$HOST_CREDS')).get('NVIDIA_API_KEY',''))" 2>/dev/null)
+  local kname=NVIDIA_API_KEY
+  case "$base" in *openrouter.ai*) kname=OPENROUTER_API_KEY ;; esac
+  key=$(python3 -c "import json;print(json.load(open('$HOST_CREDS')).get('$kname',''))" 2>/dev/null)
   [ -n "$key" ] || {
-    echo "no NVIDIA_API_KEY in host creds"
+    echo "no $kname in host creds"
     return 1
   }
   body=$(python3 -c 'import json,sys
