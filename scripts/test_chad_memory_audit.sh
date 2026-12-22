@@ -23,10 +23,33 @@ check "stock USER template is flagged" '[ "$(template_hits <<<"$stock_user")" -g
 stock_soul=$'# SOUL.md - Who You Are\n\nWant a sharper version? See [SOUL.md Personality Guide](/concepts/soul).\n'
 stock_agents=$'# AGENTS.md\n\n## First Run\n\n### 😊 React Like a Human!\n'
 stock_heartbeat=$'# Keep this file empty (or with only comments) to skip heartbeat API calls.\n'
-check "stock SOUL template is flagged" '[ "$(template_hits <<<"$stock_soul")" -ge 1 ]'
+check "the SOUL guide link alone is no placeholder line" '[ "$(template_hits <<<"$stock_soul")" = 0 ]'
 check "stock AGENTS template is flagged" '[ "$(template_hits <<<"$stock_agents")" -ge 2 ]'
 check "an empty HEARTBEAT (heartbeats off) is not flagged" '[ "$(template_hits <<<"$stock_heartbeat")" = 0 ]'
 check "a filled-in file is not flagged" '[ "$(template_hits <<<"$tuned")" = 0 ]'
+
+# The bootstrap probe, run here on temp folders instead of the sandbox.
+# 2026-12-22: the real SOUL.md keeps the template's guide link and was flagged.
+pt=$(mktemp -d)
+mkdir -p "$pt/ws" "$pt/tpl"
+for f in SOUL IDENTITY HEARTBEAT; do
+  printf -- '---\nsummary: "%s"\n---\n\n# %s.md\n\nWant a sharper version? See [SOUL.md Personality Guide](/concepts/soul).\n\nstock\n' "$f" "$f" >"$pt/tpl/$f.md"
+  printf '# %s.md\n\nWant a sharper version? See [SOUL.md Personality Guide](/concepts/soul).\n\nstock\n' "$f" >"$pt/ws/$f.md"
+done
+printf '# SOUL.md\n\nWant a sharper version? See [SOUL.md Personality Guide](/concepts/soul).\n\nChad is blunt and kind.\n' >"$pt/ws/SOUL.md"
+printf '# USER.md\n\n- **Name:**\n' >"$pt/ws/USER.md"
+probe=$(WORKSPACE="$pt/ws" TEMPLATES="$pt/tpl" BOOTSTRAP_FILES="SOUL.md IDENTITY.md USER.md HEARTBEAT.md MEMORY.md" bootstrap_probe)
+rows=$(sh -c "$probe")
+verdict() { awk -v f="$1" '$1 == f' <<<"$rows" | { read -r n b h s && is_stock "$n" "$h" "$s" && echo stock || echo filled; }; }
+check "a filled-in SOUL with the guide link is not stock" '[ "$(verdict SOUL.md)" = filled ]'
+check "an unchanged template is stock" '[ "$(verdict IDENTITY.md)" = stock ] && awk "\$1==\"IDENTITY.md\"" <<<"$rows" | grep -q " 1$"'
+check "a placeholder line is still stock" '[ "$(verdict USER.md)" = stock ]'
+check "an unchanged HEARTBEAT is not stock" '[ "$(verdict HEARTBEAT.md)" = filled ]'
+check "a missing file is reported missing" 'grep -qx "MEMORY.md -1 0 0" <<<"$rows"'
+rows_no_tpl=$(sh -c "$(WORKSPACE="$pt/ws" TEMPLATES="$pt/none" BOOTSTRAP_FILES=IDENTITY.md bootstrap_probe)")
+no_tpl=$(awk '{print $3, $4}' <<<"$rows_no_tpl")
+check "without templates only placeholder lines count" '[ "$no_tpl" = "0 0" ]'
+rm -rf "$pt"
 
 slugs=$(
   for i in $(seq -w 1 313); do

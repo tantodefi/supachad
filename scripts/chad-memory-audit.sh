@@ -27,10 +27,31 @@ BOOTSTRAP_FILES="AGENTS.md SOUL.md TOOLS.md IDENTITY.md USER.md HEARTBEAT.md MEM
 
 # Lines that only appear in OpenClaw's stock workspace templates.
 # HEARTBEAT.md is left out on purpose: the stock empty file is how heartbeats are turned off.
-TEMPLATE_MARKERS='Fill this in during your first conversation|_\(pick something you like\)_|Learn about the person you.re helping|^- \*\*Name:\*\*[[:space:]]*$|Camera names and locations|^- living-room → Main area|Want a sharper version\? See \[SOUL.md Personality Guide\]|^### .*React Like a Human!|^## First Run$'
+# Not SOUL.md's "Want a sharper version? See [SOUL.md Personality Guide]" link:
+# the real SOUL.md kept it, so it flagged a filled-in file. Stock SOUL.md has
+# no other placeholder line; it is caught by the exact template match below.
+TEMPLATE_MARKERS='Fill this in during your first conversation|_\(pick something you like\)_|Learn about the person you.re helping|^- \*\*Name:\*\*[[:space:]]*$|Camera names and locations|^- living-room → Main area|^### .*React Like a Human!|^## First Run$'
+# OpenClaw's templates on the pod. It writes them into a workspace minus the
+# front matter, which STRIP_FRONT_MATTER drops (as chad-backup-to-github does).
+TEMPLATES="${CHAD_OPENCLAW_TEMPLATES:-/usr/local/lib/node_modules/openclaw/docs/reference/templates}"
+STRIP_FRONT_MATTER='NR==1 && /^---/ {f=1; next} f && /^---/ {f=0; next} !f && (seen || NF) {seen=1; print}'
 
 # template_hits FILE_TEXT_ON_STDIN -> number of stock-template lines.
 template_hits() { grep -cE "$TEMPLATE_MARKERS" || true; }
+
+# bootstrap_probe -> sh run in the sandbox. One line per bootstrap file:
+# "<file> <bytes> <placeholder lines> <1 if it is the template, unchanged>",
+# or "<file> -1 0 0" when the file is missing.
+bootstrap_probe() {
+  printf '%s' "cd $WORKSPACE && for f in $BOOTSTRAP_FILES; do [ -f \"\$f\" ] || { echo \"\$f -1 0 0\"; continue; }; t=\"$TEMPLATES/\$f\"; s=0; [ -r \"\$t\" ] && [ \"\$(awk '$STRIP_FRONT_MATTER' \"\$t\")\" = \"\$(cat \"\$f\")\" ] && s=1; printf '%s %s %s %s\n' \"\$f\" \"\$(wc -c <\"\$f\")\" \"\$(grep -cE '$TEMPLATE_MARKERS' \"\$f\" || true)\" \"\$s\"; done"
+}
+
+# is_stock FILE HITS SAME -> true when the file is still a stock template.
+# HEARTBEAT.md is never stock: the template is how heartbeats are turned off.
+is_stock() {
+  [ "$1" = HEARTBEAT.md ] && return 1
+  [ "${2:-0}" -gt 0 ] || [ "${3:-0}" = 1 ]
+}
 
 # chunk_families SLUGS_ON_STDIN -> "<family> <total> <count>" for slugs like <family>-chunk-0001-0313.
 chunk_families() {
@@ -48,21 +69,25 @@ dupe_candidates() {
 }
 
 cmd_bootstrap() {
-  local f bytes hits total=0 bad=0 out
-  out=$(px "cd $WORKSPACE && for f in $BOOTSTRAP_FILES; do [ -f \"\$f\" ] || { echo \"\$f -1 0\"; continue; }; printf '%s %s %s\n' \"\$f\" \"\$(wc -c <\"\$f\")\" \"\$(grep -cE '$TEMPLATE_MARKERS' \"\$f\" || true)\"; done")
+  local f bytes hits same total=0 bad=0 out
+  out=$(px "$(bootstrap_probe)")
   [ -n "$out" ] || {
     warn "bootstrap: could not read $WORKSPACE"
     return 1
   }
-  while read -r f bytes hits; do
+  while read -r f bytes hits same; do
     if [ "$bytes" = -1 ]; then
       log "bootstrap: $f missing"
       continue
     fi
     total=$((total + bytes))
-    if [ "${hits:-0}" -gt 0 ]; then
+    if is_stock "$f" "$hits" "$same"; then
       bad=$((bad + 1))
-      log "bootstrap: $f ${bytes}B ~$((bytes / 4)) tokens — STOCK TEMPLATE ($hits placeholder lines)"
+      if [ "${same:-0}" = 1 ]; then
+        log "bootstrap: $f ${bytes}B ~$((bytes / 4)) tokens — STOCK TEMPLATE (unchanged OpenClaw template)"
+      else
+        log "bootstrap: $f ${bytes}B ~$((bytes / 4)) tokens — STOCK TEMPLATE ($hits placeholder lines)"
+      fi
     else
       log "bootstrap: $f ${bytes}B ~$((bytes / 4)) tokens"
     fi
