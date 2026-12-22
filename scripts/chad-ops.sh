@@ -710,6 +710,10 @@ cmd_restore_runtime() {
   # 2026-10-14 reboot lost MEMORY.md and 109 daily notes while IDENTITY.md
   # etc. survived). Pull workspace/ once and copy with no-clobber, so live
   # files (today's notes, identity) are never overwritten.
+  # One exception: a persona file that is still OpenClaw's stock template is
+  # not live state. It makes restore-data report "state survived" and blocks
+  # the no-clobber copy, so replace it (2026-12-18: an old full backup unpacked
+  # over /sandbox left stock files that recover then kept).
   # Plus an explicit ALLOWLIST of [runtime-dirs]. NOT the whole section: the
   # backup only adds/updates, never deletes, so a no-clobber copy of agents/,
   # state/experiments/ or skills/ resurrects things removed on purpose (April
@@ -726,9 +730,21 @@ cmd_restore_runtime() {
   curl -fsSL -m 120 -H "Authorization: token $tok" "https://api.github.com/repos/$repo/tarball/main" 2>/dev/null \
     | tar xz -C "$tmpd" --strip-components=1 "${inc[@]}" 2>/dev/null
   if [ -d "$tmpd/workspace" ]; then
+    local swapped
     before=$(sshp 'find /sandbox/.openclaw/workspace -type f | wc -l')
+    # shellcheck disable=SC2016 # expands in the sandbox
     COPYFILE_DISABLE=1 tar czf - --no-xattrs -C "$tmpd" workspace | base64 \
-      | sshin 'rm -rf /tmp/ws-restore && mkdir -p /tmp/ws-restore && base64 -d | tar xzf - -C /tmp/ws-restore && cp -Rn /tmp/ws-restore/workspace/. /sandbox/.openclaw/workspace/ && rm -rf /tmp/ws-restore' >/dev/null
+      | sshin 'rm -rf /tmp/ws-restore && mkdir -p /tmp/ws-restore && base64 -d | tar xzf - -C /tmp/ws-restore && cp -Rn /tmp/ws-restore/workspace/. /sandbox/.openclaw/workspace/; rm -f /tmp/ws-swapped
+        for f in SOUL.md IDENTITY.md USER.md TOOLS.md AGENTS.md; do
+          t=/usr/local/lib/node_modules/openclaw/docs/reference/templates/$f; new=/tmp/ws-restore/workspace/$f; live=/sandbox/.openclaw/workspace/$f
+          [ -r "$t" ] && [ -s "$new" ] && [ -f "$live" ] || continue
+          stock=$(awk "NR==1 && /^---/ {f=1; next} f && /^---/ {f=0; next} !f && (seen || NF) {seen=1; print}" "$t")
+          [ "$(cat "$live")" = "$stock" ] && [ "$(cat "$new")" != "$stock" ] || continue
+          cp "$new" "$live.part" && mv "$live.part" "$live" && echo "$f" >>/tmp/ws-swapped
+        done
+        rm -rf /tmp/ws-restore' >/dev/null
+    swapped=$(sshp 'cat /tmp/ws-swapped 2>/dev/null; rm -f /tmp/ws-swapped' | tr '\n' ' ')
+    [ -n "${swapped// /}" ] && ok "workspace: replaced stock templates with the chad-state copies: $swapped"
     after=$(sshp 'find /sandbox/.openclaw/workspace -type f | wc -l')
     if [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then
       [ "$after" -gt "$before" ] && ok "workspace: restored $((after - before)) missing files (no-clobber)" || ok "workspace: nothing missing"
