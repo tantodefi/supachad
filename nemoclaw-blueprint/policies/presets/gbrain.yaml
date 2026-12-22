@@ -7,7 +7,7 @@
 
 preset:
   name: gbrain
-  description: "GBrain knowledge brain — host MCP server + NVIDIA embeddings + Anthropic query expansion."
+  description: "GBrain knowledge brain — host MCP server + OpenRouter (formerly NVIDIA) embeddings + Anthropic query expansion."
 
 network_policies:
   # Note: gbrain is intentionally NOT registered as an MCP server (see
@@ -31,6 +31,24 @@ network_policies:
         tls: terminate
         rules:
           - allow: { method: POST, path: "/v1/embeddings" }
+    binaries:
+      - { path: /usr/local/bin/gbrain }
+      - { path: /usr/local/bin/gbrain-bin }
+      - { path: /usr/local/bin/bun }
+
+  # Chad's embedder since 2026-12-22 (openrouter:openai/text-embedding-3-small):
+  # NVIDIA's hosted embed models went DEGRADED or "not found for account".
+  # Embeddings only; no chat or other OpenRouter paths.
+  gbrain_openrouter_embeddings:
+    name: gbrain_openrouter_embeddings
+    endpoints:
+      - host: openrouter.ai
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        tls: terminate
+        rules:
+          - allow: { method: POST, path: "/api/v1/embeddings" }
     binaries:
       - { path: /usr/local/bin/gbrain }
       - { path: /usr/local/bin/gbrain-bin }

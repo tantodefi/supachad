@@ -37,9 +37,11 @@ GBRAIN_DIR=/sandbox/.gbrain
 # Where chad-ops memory-register puts LanceDB. recover restores LanceDB before
 # that step has written dbPath to a wiped openclaw.json.
 LANCEDB_DEFAULT_PATH=/sandbox/.openclaw-data/memory/lancedb
-# The embedder the snapshots were made with (chad-restore-from-github sets the
-# same). A wiped sandbox's config.json names none.
-GBRAIN_EMBED_MODEL=nvidia:nvidia/nemotron-3.5-embed-1b GBRAIN_EMBED_DIMS=1536
+# The embedder a snapshot's vectors come from. Each snapshot's manifest records
+# it since 2026-12-22; older ones name none and were all made with nemotron
+# (NVIDIA), so that is the fallback. A restore must label the brain with the
+# model its vectors came from, or search compares vectors of two models.
+GBRAIN_LEGACY_EMBED_MODEL=nvidia:nvidia/nemotron-3.5-embed-1b GBRAIN_LEGACY_EMBED_DIMS=1536
 LANCEDB_MODULE_DIRS="/usr/local/lib/chad-plugins/memory-lancedb /sandbox/.openclaw/plugin-runtimes/memory-lancedb /sandbox/.openclaw/plugin-runtime-deps"
 LANCEDB_RUNTIME_DIRS="/usr/local/lib/chad-plugins/memory-lancedb /usr/local/lib/node_modules/openclaw/dist/extensions/memory-lancedb /sandbox/.openclaw/plugin-runtimes/memory-lancedb"
 # Retention (docs/design/chad-memory-backup-plan.md#retention).
@@ -215,9 +217,13 @@ exit \$rc" >"$out/gbrain.tar.gz" 2>/dev/null || ! tar_only_under "$out/gbrain.ta
     rm -rf "$out"
     return 1
   fi
+  local emodel edims
+  read -r emodel edims <<<"$(px "python3 -c \"import json;c=json.load(open('$GBRAIN_DIR/config.json'));print(c.get('embedding_model',''),c.get('embedding_dimensions',''))\"" 2>/dev/null | tail -1)"
+  [[ "$edims" =~ ^[0-9]+$ ]] || edims=null
   write_manifest "$out" gbrain created_at="\"$ts\"" top='"brain.pglite"' \
     tar_sha256="\"$(sha "$out/gbrain.tar.gz")\"" tar_bytes="$(wc -c <"$out/gbrain.tar.gz" | tr -d ' ')" \
-    pages="${pages:-null}" chunks="${chunks:-null}"
+    pages="${pages:-null}" chunks="${chunks:-null}" \
+    embedding_model="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] or None))' "$emodel")" embedding_dimensions="$edims"
   log "gbrain: snapshot $ts ($(wc -c <"$out/gbrain.tar.gz" | tr -d ' ') bytes, pages=${pages:-unknown})"
 }
 
@@ -489,6 +495,16 @@ cmd_restore_gbrain() {
     warn "restore: $(basename "$snap") does not match its manifest, or holds other paths — refused"
     return 1
   fi
+  local rmodel rdims
+  rmodel=$(manifest_get "$snap/manifest.json" embedding_model)
+  rdims=$(manifest_get "$snap/manifest.json" embedding_dimensions)
+  if [ -z "$rmodel" ]; then
+    rmodel=$GBRAIN_LEGACY_EMBED_MODEL rdims=$GBRAIN_LEGACY_EMBED_DIMS
+  fi
+  [[ "$rmodel" =~ ^[A-Za-z0-9._:/-]+$ && "$rdims" =~ ^[0-9]+$ ]] || {
+    warn "restore: $(basename "$snap") names an unusable embedder (${rmodel:-?} @ ${rdims:-?}) — refused"
+    return 1
+  }
   ts=$(stamp)
   # Unpack beside the live brain, then swap under gbrain's owner lock. The old
   # brain is renamed, never deleted.
@@ -505,7 +521,7 @@ try:
 except Exception:
     c = {}
 c.update(engine='pglite', database_path='$GBRAIN_DIR/brain.pglite',
-         embedding_model='$GBRAIN_EMBED_MODEL', embedding_dimensions=$GBRAIN_EMBED_DIMS)
+         embedding_model='$rmodel', embedding_dimensions=$rdims)
 json.dump(c, open('config.json.new', 'w'), indent=2)
 os.replace('config.json.new', 'config.json')
 PY" <"$snap/gbrain.tar.gz" >/dev/null 2>&1; then

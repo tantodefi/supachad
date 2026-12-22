@@ -163,12 +163,14 @@ if [ -d "$tmp_dir/state/brain" ] && command -v gbrain >/dev/null 2>&1; then
     fi
     # A wiped pod has no brain config: initialise it with Chad's embedder
     # before importing, or gbrain >= 0.60 would self-init with its default
-    # provider. Same settings as the 2026-11-24 cutover (scripts/gbrain-patches/).
-    if ! grep -q 'nemotron-3.5-embed' /sandbox/.gbrain/config.json 2>/dev/null; then
+    # provider. Since 2026-12-22: OpenRouter's openai/text-embedding-3-small
+    # @ 1536 (NVIDIA's hosted embed models are DEGRADED or not found for the
+    # account). A config that already names an embedder is left alone.
+    if ! grep -q '"embedding_model"' /sandbox/.gbrain/config.json 2>/dev/null; then
       HOME=/sandbox gbrain init --pglite --non-interactive \
-        --embedding-model nvidia:nemotron-3.5-embed-1b --embedding-dimensions 1536 >/dev/null 2>&1 \
-        && log "gbrain initialised (nemotron-3.5-embed-1b @ 1536)" || warn "gbrain init failed"
-      HOME=/sandbox gbrain pricing set nvidia:nemotron-3.5-embed-1b --rate 0 --source https://build.nvidia.com >/dev/null 2>&1 || true
+        --embedding-model openrouter:openai/text-embedding-3-small --embedding-dimensions 1536 >/dev/null 2>&1 \
+        && log "gbrain initialised (openrouter:openai/text-embedding-3-small @ 1536)" || warn "gbrain init failed"
+      HOME=/sandbox gbrain pricing set openrouter:openai/text-embedding-3-small --rate 0.02 --source https://openrouter.ai/openai/text-embedding-3-small >/dev/null 2>&1 || true
       HOME=/sandbox gbrain transcripts archive off >/dev/null 2>&1 || true
     fi
     # Keep gbrain's stderr: on 2026-12-16 a wiped pod's import failed with it

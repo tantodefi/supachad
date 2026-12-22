@@ -283,7 +283,7 @@ if [ "$skip_creds" -eq 0 ]; then
   sandbox_creds="$(python3 -c "
 import json, sys
 src = json.load(open('${CREDENTIALS_SRC}'))
-keep = ['PROTON_USERNAME', 'PROTON_PASSWORD', 'GITHUB_TOKEN', 'BRAVE_API_KEY', 'NVIDIA_API_KEY', 'ANTHROPIC_API_KEY', 'NEMOCLAW_INVOKER_TOKEN',
+keep = ['PROTON_USERNAME', 'PROTON_PASSWORD', 'GITHUB_TOKEN', 'BRAVE_API_KEY', 'NVIDIA_API_KEY', 'OPENROUTER_API_KEY', 'ANTHROPIC_API_KEY', 'NEMOCLAW_INVOKER_TOKEN',
         # chad-webui (OpenWebUI tools via the CF-Access-protected URL) + chad-spawn/dispatch
         'OPENWEBUI_API_KEY', 'CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET', 'CHAD_STATE_REPO']
 out = {k: src[k] for k in keep if k in src}
@@ -501,8 +501,11 @@ if [ "$skip_gbrain" -eq 0 ]; then
       # scripts/gbrain-patches/). nemotron-3.5-embed-1b accepts dimensions=1536,
       # which is under the pgvector HNSW 2000-dim cap, so the index is restored.
       # 0.60 init no longer clobbers config.json and is idempotent on a live brain.
+      # Since 2026-12-22 the embedder is OpenRouter's openai/text-embedding-3-small
+      # @ 1536 (same width, so the HNSW index stays): NVIDIA's hosted embed
+      # models went DEGRADED or not found for the account.
       ssh "$REMOTE_HOST" 'HOME=/sandbox gbrain init --pglite --non-interactive \
-        --embedding-model nvidia:nemotron-3.5-embed-1b --embedding-dimensions 1536 \
+        --embedding-model openrouter:openai/text-embedding-3-small --embedding-dimensions 1536 \
         2>/dev/null || true'
       gbrain_status="$(ssh "$REMOTE_HOST" 'gbrain doctor 2>&1 | tail -3')"
       info "gbrain init done: ${gbrain_status}"

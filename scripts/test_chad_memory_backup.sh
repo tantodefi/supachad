@@ -202,6 +202,15 @@ echo '{"engine":"pglite","database_path":"/x","keep":1}' >"$SB/.gbrain/config.js
 check "an empty brain is not kept as a snapshot" "$(cmd_gbrain && echo kept || echo refused)" refused
 check "and leaves nothing behind" "$(find "$ROOT/gbrain" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" 0
 
+# A snapshot records the embedder its vectors came from (2026-12-22: NVIDIA → OpenRouter).
+echo 4 >"$SB/.gbrain/brain.pglite/pages"
+echo '{"engine":"pglite","embedding_model":"openrouter:openai/text-embedding-3-small","embedding_dimensions":1536}' >"$SB/.gbrain/config.json"
+cmd_gbrain >/dev/null
+rec=$(newest gbrain)
+check "a snapshot records its embedder" "$(manifest_get "$rec/manifest.json" embedding_model) $(manifest_get "$rec/manifest.json" embedding_dimensions)" "openrouter:openai/text-embedding-3-small 1536"
+rm -rf "$ROOT/gbrain" "$SB/.gbrain/brain.pglite/pages"
+echo '{"engine":"pglite","database_path":"/x","keep":1}' >"$SB/.gbrain/config.json"
+
 mksnap() { # name pages
   mkdir -p "$ROOT/gbrain/$1" "$tmp/s/brain.pglite"
   echo "$2" >"$tmp/s/brain.pglite/pages"
@@ -228,6 +237,21 @@ rm -rf "$SB/.gbrain"
 NOPAGES=x cmd_restore_gbrain --if-empty
 check "a missing brain is restored too" "$(cat "$SB/.gbrain/brain.pglite/pages" 2>/dev/null)" 7
 check "and its config names the embedder" "$(grep -c nemotron-3.5-embed-1b "$SB/.gbrain/config.json" 2>/dev/null)" 1
+# A snapshot that names its embedder is restored under that embedder, not nemotron.
+rm -rf "$SB/.gbrain"
+mksnap 20261222T000000Z 11
+write_manifest "$ROOT/gbrain/20261222T000000Z" gbrain pages=11 tar_sha256="\"$(sha "$ROOT/gbrain/20261222T000000Z/gbrain.tar.gz")\"" \
+  embedding_model='"openrouter:openai/text-embedding-3-small"' embedding_dimensions=1536
+NOPAGES=x cmd_restore_gbrain --if-empty
+check "a restore uses the snapshot's own embedder" \
+  "$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["embedding_model"], c["embedding_dimensions"])' "$SB/.gbrain/config.json")" \
+  "openrouter:openai/text-embedding-3-small 1536"
+write_manifest "$ROOT/gbrain/20261222T000000Z" gbrain pages=11 tar_sha256="\"$(sha "$ROOT/gbrain/20261222T000000Z/gbrain.tar.gz")\"" \
+  embedding_model="\"x'; rm -rf /\"" embedding_dimensions=1536
+check "an unusable embedder name is refused" "$(cmd_restore_gbrain "$ROOT/gbrain/20261222T000000Z" && echo restored || echo refused)" refused
+rm -rf "$ROOT/gbrain/20261222T000000Z"
+rm -rf "$SB/.gbrain"
+NOPAGES=x cmd_restore_gbrain --if-empty
 rm -f "$SB/.gbrain/brain.pglite/pages"
 echo junk >>"$ROOT/gbrain/20261201T000000Z/gbrain.tar.gz"
 check "a snapshot that fails its hash is refused" "$(cmd_restore_gbrain --if-empty && echo restored || echo refused)" refused
