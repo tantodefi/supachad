@@ -67,6 +67,8 @@ POD="${CHAD_POD:-chad}"
 SHIM_PORT="${CHAD_SHIM_PORT:-8901}"
 GW_PORT="${CHAD_GATEWAY_PORT:-18789}"
 HOST_CREDS="${CHAD_HOST_CREDS:-${HOME}/.nemoclaw/credentials.json}"
+# gbrain's embedder (gbrain migrate embeddings --to sets it; doctor checks it).
+GBRAIN_EMBED_MODEL=openrouter:openai/text-embedding-3-small
 SHIM_KEY_FILE="/sandbox/.openclaw-data/state/shim-api-key"
 ALLOWLIST_FILE="/sandbox/.openclaw-data/state/operator-allowlist"
 SENDERS_FILE="/sandbox/.openclaw-data/state/email-senders.json"
@@ -370,17 +372,18 @@ cmd_bonjour_off() {
 }
 
 cmd_gbrain_config() {
-  step "gbrain-config (verify /sandbox/.gbrain embed model + NVIDIA key)"
+  step "gbrain-config (verify /sandbox/.gbrain embed model + OpenRouter key)"
   # gbrain >= 0.60 keeps its own config.json (init no longer clobbers it) and
-  # reads NVIDIA_API_KEY from the env, which gbrain-wrapper.sh exports from
+  # reads OPENROUTER_API_KEY from the env, which gbrain-wrapper.sh exports from
   # /sandbox/.nemoclaw/credentials.json (needs creds-sync first). The embed
-  # model is fixed at init/migrate time: nvidia/nemotron-3.5-embed-1b @ 1536
-  # (llama-nemotron-embed-1b-v2 and nemotron-3-embed-1b both 410 since 2026-11).
+  # model is fixed at init/migrate time: openrouter:openai/text-embedding-3-small
+  # @ 1536 since 2026-12-22 (nemotron-3.5-embed-1b/8b DEGRADED, the other NVIDIA
+  # embed models "not found for account").
   # Changing the model is `gbrain migrate embeddings`, never a config edit.
   sshp 'python3 - <<PY
 import json,os
 c=json.load(open("/sandbox/.gbrain/config.json"))
-k=os.path.exists("/sandbox/.nemoclaw/credentials.json") and json.load(open("/sandbox/.nemoclaw/credentials.json")).get("NVIDIA_API_KEY","")
+k=os.path.exists("/sandbox/.nemoclaw/credentials.json") and json.load(open("/sandbox/.nemoclaw/credentials.json")).get("OPENROUTER_API_KEY","")
 print("embedding_model:",c.get("embedding_model"),"dims:",c.get("embedding_dimensions"),"key_set:",bool(k))
 PY'
 }
@@ -603,7 +606,7 @@ cmd_creds_sync() {
   local filtered
   filtered="$(python3 -c "
 import json,sys
-keep=['PROTON_USERNAME','PROTON_PASSWORD','GITHUB_TOKEN','BRAVE_API_KEY','NVIDIA_API_KEY','ANTHROPIC_API_KEY','NEMOCLAW_INVOKER_TOKEN','OPENWEBUI_API_KEY','CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET','CHAD_STATE_REPO']
+keep=['PROTON_USERNAME','PROTON_PASSWORD','GITHUB_TOKEN','BRAVE_API_KEY','NVIDIA_API_KEY','OPENROUTER_API_KEY','ANTHROPIC_API_KEY','NEMOCLAW_INVOKER_TOKEN','OPENWEBUI_API_KEY','CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET','CHAD_STATE_REPO']
 src=json.load(open('$HOST_CREDS'))
 json.dump({k:src[k] for k in keep if k in src}, sys.stdout)
 " 2>/dev/null)"
@@ -1120,10 +1123,10 @@ print(("ok " if s.get("ok") else "fail ") + s.get("ts", "?") + " " + (s.get("rea
     [ "$(kx "grep -c 'nemoclaw: operator-aware memory' /usr/local/lib/node_modules/openclaw/dist/extensions/memory-lancedb/index.js")" = 1 ] \
       && ok "memory capture patch in place" || bad "memory capture patch missing — chats are not saved (run: chad-ops memory-register, then restart-gateway)"
   fi
-  # gbrain embed config (NVIDIA key, not clobbered)
+  # gbrain embed config (OpenRouter key in the pod, model not clobbered)
   local ek
-  ek=$(sshp "python3 -c \"import json;c=json.load(open('/sandbox/.gbrain/config.json'));k=json.load(open('/sandbox/.nemoclaw/credentials.json')).get('NVIDIA_API_KEY','');print('y' if k and 'nemotron-3.5-embed' in str(c.get('embedding_model','')) else 'n')\"" 2>/dev/null)
-  [ "$ek" = "y" ] && ok "gbrain embed config OK (NVIDIA nemotron-3.5)" || bad "gbrain embed model/key wrong → embeds 410/401 (run: chad-ops gbrain-config)"
+  ek=$(sshp "python3 -c \"import json;c=json.load(open('/sandbox/.gbrain/config.json'));k=json.load(open('/sandbox/.nemoclaw/credentials.json')).get('OPENROUTER_API_KEY','');print('y' if k and str(c.get('embedding_model','')) == '$GBRAIN_EMBED_MODEL' else 'n')\"" 2>/dev/null)
+  [ "$ek" = "y" ] && ok "gbrain embed config OK ($GBRAIN_EMBED_MODEL)" || bad "gbrain embed model/key wrong → embeds fail (run: chad-ops creds-sync, then chad-ops gbrain-config)"
   # inbox noise today
   local errs
   errs=$(sshp "grep \$(date -u +%Y-%m-%d) '$INBOX' 2>/dev/null | grep -c '\"severity\":\"error\"'")
@@ -1408,8 +1411,8 @@ cmd_recover() {
   cmd_restore_data
   cmd_brain_restore   # only if the chad-state import left the brain empty
   cmd_restore_runtime # small config files restore-data skips when the brain survived
-  # No gbrain-dims here: the current embedder (nemotron-3.5-embed-1b) uses 1536,
-  # and forcing vector(2048) would break it.
+  # No gbrain-dims here: the current embedder (OpenRouter text-embedding-3-small)
+  # uses 1536, and forcing vector(2048) would break it.
   cmd_deploy || true
   cmd_bonjour_off     # before gateway restart: stops the ~20s crash loop
   cmd_skills_register # before gateway restart: loads Chad's custom skills
