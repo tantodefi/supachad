@@ -148,6 +148,37 @@ rm -rf "$ROOT/gbrain"
 mkdir -p "$ROOT/gbrain/20200101T000000Z"
 check "an old gbrain copy: overdue" "$(cmd_status >/dev/null && echo fresh || echo overdue)" overdue
 
+# ── an empty LanceDB is named, not hidden behind "fresh" (2026-12-19..22) ──
+rm -rf "$ROOT/lancedb" "$ROOT/gbrain"
+mkdir -p "$ROOT/gbrain/$(stamp)"
+snapdir="$ROOT/lancedb/$(stamp)"
+mkdir -p "$snapdir"
+write_manifest "$snapdir" lancedb lancedb='{"rows": 0, "tables": 0}'
+check "status names an empty store" "$(cmd_status | grep -c 'lancedb:.*EMPTY (0 memories)')" 1
+check "an empty store is still a fresh backup" "$(cmd_status >/dev/null && echo fresh || echo overdue)" fresh
+write_manifest "$snapdir" lancedb lancedb='{"rows": 12, "tables": 1}'
+check "a store with rows is not called empty" "$(cmd_status | grep -c EMPTY)" 0
+write_manifest "$snapdir" lancedb
+check "a manifest without rows is not called empty" "$(cmd_status | grep -c EMPTY)" 0
+echo '{"plugins":{"entries":{"memory-lancedb":{"config":{"dbPath":"/sandbox/.openclaw/memory/lancedb"}}}}}' >"$SB/.openclaw/openclaw.json"
+rm -rf "$SB/.openclaw/memory/lancedb"
+mkdir -p "$SB/.openclaw/memory/lancedb"
+lancedb_fingerprint "$(lancedb_path)" >"$ROOT/state/lancedb.fingerprint"
+write_manifest "$snapdir" lancedb lancedb='{"rows": 0, "tables": 0}'
+log() { echo "[memory-backup] $*"; } # these two read the message
+check "the hourly run says the store is still empty" "$(cmd_lancedb 2>&1 | grep -c 'still empty (0 memories)')" 1
+write_manifest "$snapdir" lancedb lancedb='{"rows": 3, "tables": 1}'
+check "an unchanged store with rows is just skipped" "$(cmd_lancedb 2>&1 | grep -c 'unchanged since the last snapshot')" 1
+log() { :; }
+
+# ── doctor's embedding verdict (chad-ops embed_verdict) ──
+eval "$(sed -n '/^embed_verdict() {/,/^}/p' "$here/chad-ops.sh")"
+check "a 200 is ok" "$(embed_verdict 200 '{}')" ok
+check "NVIDIA's detail is reported" "$(embed_verdict 400 '{"status":400,"detail":"DEGRADED function cannot be invoked"}')" "HTTP 400: DEGRADED function cannot be invoked"
+check "an OpenAI-style error is reported" "$(embed_verdict 401 '{"error":{"message":"bad key"}}')" "HTTP 401: bad key"
+check "no answer at all is reported" "$(embed_verdict '' '')" "HTTP none: no detail"
+check "a failed call returns non-zero" "$(embed_verdict 500 x >/dev/null && echo zero || echo nonzero)" nonzero
+
 # ── recover restores LanceDB before registering the plugin ──
 order=$(sed -n '/^cmd_recover() {/,/^}/p' "$here/chad-ops.sh" | grep -nE '^  cmd_memory_(restore|register)' | cut -d: -f1 | tr '\n' ' ')
 read -r first second <<<"$order"
