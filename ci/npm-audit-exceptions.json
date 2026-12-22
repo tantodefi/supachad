@@ -1,4 +1,41 @@
 {
   "schemaVersion": 1,
-  "exceptions": []
+  "exceptions": [
+    {
+      "advisory": "GHSA-fc4x-77cm-c82f",
+      "package": "promzard",
+      "installedVersion": "4.0.0",
+      "severity": "high",
+      "graph": "openclaw-runtime",
+      "decision": "not-affected",
+      "owner": "@tantodefi",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/15250",
+      "expires": "2027-01-20",
+      "rationale": "promzard is reachable only through npm's bundled init-package-json, which runs for `npm init`. OpenClaw invokes npm-cli.js only to install and update packages and never runs `npm init`, and no patched promzard release exists (advisory range <=4.0.0)."
+    },
+    {
+      "advisory": "GHSA-fc4x-77cm-c82f",
+      "package": "promzard",
+      "installedVersion": "4.0.0",
+      "severity": "high",
+      "graph": "openclaw-migration-2026.9.7-runtime",
+      "decision": "not-affected",
+      "owner": "@tantodefi",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/15250",
+      "expires": "2027-01-20",
+      "rationale": "promzard is reachable only through npm's bundled init-package-json, which runs for `npm init`. OpenClaw invokes npm-cli.js only to install and update packages and never runs `npm init`, and no patched promzard release exists (advisory range <=4.0.0)."
+    },
+    {
+      "advisory": "GHSA-fc4x-77cm-c82f",
+      "package": "promzard",
+      "installedVersion": "4.0.0",
+      "severity": "high",
+      "graph": "reviewed-archive-graph",
+      "decision": "not-affected",
+      "owner": "@tantodefi",
+      "trackingIssue": "https://github.com/NVIDIA/NemoClaw/pull/15250",
+      "expires": "2027-01-20",
+      "rationale": "promzard is reachable only through npm's bundled init-package-json, which runs for `npm init`. OpenClaw invokes npm-cli.js only to install and update packages and never runs `npm init`, and no patched promzard release exists (advisory range <=4.0.0)."
+    }
+  ]
 }
