@@ -38,6 +38,7 @@
     "tools/mcp-tool-discovery-runtime/streamable-http-client.test.ts",
     "scripts/gbrain-patches",
     "scripts/chad-smithers",
+    "scripts/google-reader-mcp",
     "scripts/lib/openshell-sdk-install.mts"
   ]
 }
