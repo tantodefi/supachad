@@ -7,7 +7,7 @@
 
 preset:
   name: gbrain
-  description: "GBrain knowledge brain — host MCP server + OpenRouter (formerly NVIDIA) embeddings + Anthropic query expansion."
+  description: "GBrain knowledge brain — host MCP server + OpenRouter (formerly NVIDIA) embeddings for gbrain and chat memory + Anthropic query expansion."
 
 network_policies:
   # Note: gbrain is intentionally NOT registered as an MCP server (see
@@ -53,6 +53,24 @@ network_policies:
       - { path: /usr/local/bin/gbrain }
       - { path: /usr/local/bin/gbrain-bin }
       - { path: /usr/local/bin/bun }
+
+  # Chad's chat memory (the memory-lancedb plugin, run by the gateway's node)
+  # uses the same embedder as gbrain since 2026-12-22. The pod's policy already
+  # lets node reach openrouter.ai; a container sandbox gets it from this rule.
+  # Embeddings only; no chat or other OpenRouter paths.
+  chad_memory_openrouter_embeddings:
+    name: chad_memory_openrouter_embeddings
+    endpoints:
+      - host: openrouter.ai
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        tls: terminate
+        rules:
+          - allow: { method: POST, path: "/api/v1/embeddings" }
+    binaries:
+      - { path: /usr/local/bin/node }
+      - { path: /usr/bin/node }
 
   gbrain_nvidia_local_inference:
     name: gbrain_nvidia_local_inference

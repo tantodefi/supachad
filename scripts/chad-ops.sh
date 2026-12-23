@@ -470,10 +470,10 @@ MEMORY_RUNTIME_DIR=/usr/local/lib/chad-plugins/memory-lancedb
 MEMORY_PLUGIN_PKG="$MEMORY_RUNTIME_DIR/node_modules/@openclaw/memory-lancedb"
 MEMORY_PLUGIN_VERSION=2026.10.5
 MEMORY_DB_CONTAINER=/sandbox/.openclaw/memory/lancedb
-# memory-lancedb's embedder (pod mode). Since 2026-12-22 OpenRouter's
+# memory-lancedb's embedder (pod and container mode). Since 2026-12-22 OpenRouter's
 # openai/text-embedding-3-small @ 1536, like gbrain: NVIDIA's nemotron-3.5-embed
 # models answer 400 DEGRADED and its other embed models are not found for the
-# account. The key comes from the pod's credentials.json (creds-sync).
+# account. The key comes from the sandbox's credentials.json (creds-sync).
 MEMORY_EMBED_MODEL=openai/text-embedding-3-small
 MEMORY_EMBED_BASE=https://openrouter.ai/api/v1
 MEMORY_EMBED_DIMS=1536
@@ -502,21 +502,28 @@ memory_register_container() {
     bad "memory-lancedb left as is: ${out:-no answer from the sandbox}"
     return 0
   fi
-  # The embedding key is the provider's own value from openclaw.json: in a
-  # container that is OpenShell's stand-in, swapped for the real key at the
-  # proxy (the native NVIDIA profile allows /v1/embeddings). No key is written.
-  out=$(sshp "python3 - <<'PY'
-import json, subprocess
-c = json.load(open('/sandbox/.openclaw/openclaw.json'))
-key = ((c.get('models') or {}).get('providers') or {}).get('inference', {}).get('apiKey')
+  # Same embedder as pod mode (MEMORY_EMBED_*): OpenRouter text-embedding-3-small
+  # @ 1536. NVIDIA's embed models are DEGRADED or not found for the account, so
+  # the inference provider's stand-in key no longer helps. The OpenRouter key is
+  # read inside the container from credentials.json (creds-sync writes it there);
+  # it never crosses the host command line. The gbrain preset's
+  # chad_memory_openrouter_embeddings rule lets node POST /api/v1/embeddings.
+  out=$(sshp "python3 - $MEMORY_EMBED_KEY $MEMORY_EMBED_MODEL $MEMORY_EMBED_BASE $MEMORY_EMBED_DIMS $MEMORY_PLUGIN_PKG $MEMORY_DB_CONTAINER <<'PY'
+import json, os, subprocess, sys
+kname, model, base, dims, pkg, dbpath = sys.argv[1:7]
+key = os.environ.get(kname)
 if not key:
-    print('no inference provider key in openclaw.json'); raise SystemExit
-pkg = '$MEMORY_PLUGIN_PKG'
+    try:
+        key = json.load(open('/sandbox/.nemoclaw/credentials.json')).get(kname)
+    except (OSError, ValueError):
+        key = None
+if not key:
+    print('no ' + kname + ' in the container (run creds-sync)'); raise SystemExit
+c = json.load(open('/sandbox/.openclaw/openclaw.json'))
 p = c.get('plugins') or {}
 paths = list((p.get('load') or {}).get('paths') or [])
-cfg = {'embedding': {'apiKey': key, 'model': 'nvidia/nemotron-3.5-embed-1b',
-       'baseUrl': 'https://integrate.api.nvidia.com/v1', 'dimensions': 2048},
-       'dbPath': '$MEMORY_DB_CONTAINER', 'autoCapture': True, 'autoRecall': True}
+cfg = {'embedding': {'apiKey': key, 'model': model, 'baseUrl': base, 'dimensions': int(dims)},
+       'dbPath': dbpath, 'autoCapture': True, 'autoRecall': True}
 want = {'enabled': True, 'hooks': {'allowConversationAccess': True}, 'config': cfg}
 cur = (p.get('entries') or {}).get('memory-lancedb')
 if pkg in paths and cur == want and (p.get('slots') or {}).get('memory') == 'memory-lancedb':
