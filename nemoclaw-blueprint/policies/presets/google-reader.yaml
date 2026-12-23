@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Read-only Google Sheets/Docs for Chad's google-reader skill (python3).
+# GET only: Sheets API metadata and values, Drive file export, and the public
+# CSV/Markdown export on docs.google.com (which redirects to googleusercontent).
+
+preset:
+  name: google-reader
+  description: "Read-only Google Sheets and Docs (public export and API-key reads) for the google-reader skill"
+
+network_policies:
+  google_reader:
+    name: google_reader
+    endpoints:
+      - host: sheets.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/v4/spreadsheets/**" }
+      - host: www.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/drive/v3/files/*/export" }
+      - host: docs.google.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/spreadsheets/d/*/export" }
+          - allow: { method: GET, path: "/document/d/*/export" }
+      - host: "*.googleusercontent.com"
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/**" }
+    binaries:
+      - { path: /usr/bin/python3 }
+      - { path: /usr/bin/python3.11 }
