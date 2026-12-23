@@ -1,0 +1,11 @@
+{
+  // Read-only Google Sheets/Docs MCP server. Deploy with `npx wrangler deploy`.
+  // Secrets (never in this file): MCP_BEARER_TOKEN (required), GOOGLE_API_KEY (optional).
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "google-reader-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "observability": { "enabled": true }
+}

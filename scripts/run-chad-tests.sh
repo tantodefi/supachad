@@ -37,6 +37,10 @@ run "memory and context audit" bash "$here/test_chad_memory_audit.sh"
 run "container exec" bash "$here/test_chad_ops_container_exec.sh"
 run "recover reliability" bash "$here/test_chad_recover_reliability.sh"
 run "stock persona files" bash "$here/test_chad_persona_stock_guard.sh"
+run "google reader MCP (reader)" node --test "$here/google-reader-mcp/test/reader.test.ts"
+if [ -d "$here/google-reader-mcp/node_modules" ]; then
+  run "google reader MCP (tools and auth)" node --test "$here/google-reader-mcp/test/server.test.ts"
+fi
 run "memory-lancedb capture and recall" node --test "$here/chad-memory/patch-plugin.test.mts"
 run "memory-lancedb 2026.10 patch" node --test "$here/chad-memory/patch-plugin-split.test.mts"
 run "workflow JSON and health checks" node --test "$here/chad-smithers/lib/coerce.test.js" "$here/chad-smithers/lib/health-checks.test.ts"
