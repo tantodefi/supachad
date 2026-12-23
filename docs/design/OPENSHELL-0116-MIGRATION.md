@@ -66,13 +66,19 @@ model is gone in 0.0.116.
       `memory-lancedb.tgz` and its `.sha256` into `~/.nemoclaw/cache/runtime-bins`.
     - Copy the live table from `/sandbox/.openclaw-data/memory/lancedb` to
       `/sandbox/.openclaw/memory/lancedb`, owned by sandbox. The container policy keeps
-      `.openclaw-data` read-only.
+      `.openclaw-data` read-only. Only copy a table built with the same embedder
+      (OpenRouter `openai/text-embedding-3-small` at 1536 since 2026-12-22): older nemotron
+      vectors are 2048 wide and do not match.
     - Run `openclaw doctor --fix` as sandbox. It assigns the old rows to the default agent;
       2026.10 refuses the table until then.
     - Then `chad-ops memory-register`. It installs the bundle and patches it
       (`patch-plugin.py`: nemotron-3.5 input_type, operator labels).
-    - It registers the plugin with the provider's stand-in key. The native NVIDIA profile
-      allows `/v1/embeddings`.
+    - It registers the plugin with the same embedder as the pod: OpenRouter
+      `openai/text-embedding-3-small` at 1536. The key is read inside the container from
+      `/sandbox/.nemoclaw/credentials.json`, so run `creds-sync` first. The `gbrain` preset's
+      `chad_memory_openrouter_embeddings` rule lets node POST `/api/v1/embeddings`.
+      NVIDIA's embedding models no longer answer for this account, so the inference
+      provider's stand-in key is no longer used.
 11. **Serving:** ensure chad-shim running in-container (8901); `forward service --target-port 8901
     --local 127.0.0.1:8901 chad` (persistent via launchd); point OWUI/nvidia-proxy at host:8901.
     Retire the SSH-tunnel + pod-gateway watchdogs (container self-supervises the gateway).

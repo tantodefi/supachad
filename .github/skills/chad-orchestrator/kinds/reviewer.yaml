@@ -35,9 +35,10 @@ prompt_template: |
 
   ## Step 2 — Store notable findings
   If you found a non-obvious pattern worth remembering for next time:
-    gbrain put-page --title "Review: <file/PR>" \
-      --content "<finding markdown>" \
-      --tags review,security,<component>
+    gbrain put review/<component>-<short-slug> --content "# Review: <file/PR>
+
+    <finding markdown>"
+  It fails if that page exists: pick another slug, never --force.
 
   Produce a structured verdict in $CHAD_RESULT_WORKDIR/review.md.
   Last line of stdout MUST be JSON:

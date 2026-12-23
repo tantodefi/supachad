@@ -36,12 +36,15 @@
 #   chad-ops cron-reload    Re-register crons from the restored jobs.json
 #   chad-ops autorecover    (launchd) run recover only if the sandbox was wiped
 #   chad-ops embed-backfill Backfill gbrain embeddings (bg) after a restore
+#   chad-ops brain-restore  gbrain from the Mac's cold copy, if the brain is empty
 #   chad-ops memory-restore LanceDB memories from the Mac backup, if the sandbox table is empty
+#   chad-ops memory-audit   Read-only: startup files (size, stock templates), LanceDB rows, duplicate gbrain books, unused skills ("skills --apply" turns those off)
 #   chad-ops chat-prune     Drop chat/<id> brain pages for chats deleted in OpenWebUI
 #   chad-ops memory-register  Enable memory-lancedb (auto-recall/capture) in the memory slot
 #   chad-ops bonjour-off    Disable the mDNS plugin that crashes the gateway
 #   chad-ops gbrain-config  Rewrite gbrain embed config (NVIDIA key/model)
 #   chad-ops skills-register  Set skills.load.extraDirs → Chad's custom skills
+#   chad-ops skills-trim      Turn off unused bundled skills/plugins (CHAD_SKILLS_OFF)
 #   chad-ops mcp-register   Register the chad-webui MCP server (webui__* tools)
 #   chad-ops gate-check     Verify the Chad-lite allowlist denies/allows correctly
 #   chad-ops inbox-prune    Strip watchdog error noise from the agent-inbox
@@ -64,6 +67,8 @@ POD="${CHAD_POD:-chad}"
 SHIM_PORT="${CHAD_SHIM_PORT:-8901}"
 GW_PORT="${CHAD_GATEWAY_PORT:-18789}"
 HOST_CREDS="${CHAD_HOST_CREDS:-${HOME}/.nemoclaw/credentials.json}"
+# gbrain's embedder (gbrain migrate embeddings --to sets it; doctor checks it).
+GBRAIN_EMBED_MODEL=openrouter:openai/text-embedding-3-small
 SHIM_KEY_FILE="/sandbox/.openclaw-data/state/shim-api-key"
 ALLOWLIST_FILE="/sandbox/.openclaw-data/state/operator-allowlist"
 SENDERS_FILE="/sandbox/.openclaw-data/state/email-senders.json"
@@ -212,12 +217,40 @@ cmd_proton_wrap() {
   # proton-calendar skill failing "PROTON_USERNAME and PROTON_PASSWORD must be set".
   if kx 'head -c2 /usr/local/bin/proton-tool' | grep -q '^#!'; then
     ok "proton-tool wrapper present"
+    proton_bin_current
     return 0
   fi
   local b64
   b64=$(base64 <"$HERE/sandbox-bin/proton-tool-wrapper.sh" | tr -d '\n')
   kx "[ -x /usr/local/bin/proton-tool-bin ] || cp /usr/local/bin/proton-tool /usr/local/bin/proton-tool-bin; echo '$b64' | base64 -d > /usr/local/bin/proton-tool && chmod 755 /usr/local/bin/proton-tool && echo done" >/dev/null
+  # Before whoami: the first Proton call should come from the current build.
+  proton_bin_current
   if sshp 'timeout 60 proton-tool whoami 2>&1' | grep -qviE 'must be set|error'; then ok "proton-tool wrapper installed, whoami OK"; else bad "proton-tool still failing (creds-sync first?)"; fi
+}
+
+# The pod image bakes the pre-2026-10-14 proton-tool (web-mail@5.0.36), which
+# Proton rejects (422, Code 5003 "out of date"), and a recreated pod reverts
+# /usr/local to the image. On 2026-12-17 a pod wipe put it back and email went
+# down again, because runtime-bins only replaces binaries in container mode.
+# Swap in the cached current build (it reads PROTON_APP_VERSION; built from
+# .github/skills/proton-calendar, see BUILD.md) whenever the pod has the old one.
+# This only sticks before the container's first Proton call: OpenShell pins an
+# egress binary's hash on first use and then denies a changed file. recover runs
+# proton-wrap before anything else talks to Proton, so after a wipe it holds;
+# on a pod that already used the old build, restart the container first.
+proton_bin_current() {
+  local cache="$RUNTIME_CACHE/proton-tool-bin"
+  if kx 'grep -a -c PROTON_APP_VERSION /usr/local/bin/proton-tool-bin 2>/dev/null' | grep -q '^[1-9]'; then
+    return 0
+  fi
+  if [ ! -f "$cache" ] || ! grep -a -q PROTON_APP_VERSION "$cache"; then
+    bad "proton-tool-bin is the retired web-mail@5.0.36 build and $cache is missing or also old: build it (BUILD.md) for linux/arm64"
+    return 1
+  fi
+  put_into_sandbox "$cache" /tmp/proton-tool-bin.new \
+    && kx 'install -m 755 -o 0 -g 0 /tmp/proton-tool-bin.new /usr/local/bin/proton-tool-bin && rm -f /tmp/proton-tool-bin.new && echo y' | grep -q y \
+    && ok "proton-tool-bin replaced with the current build ($(shasum -a 256 "$cache" | cut -c1-12))" \
+    || bad "could not install $cache into the sandbox"
 }
 
 cmd_handshake_sync() {
@@ -339,17 +372,18 @@ cmd_bonjour_off() {
 }
 
 cmd_gbrain_config() {
-  step "gbrain-config (verify /sandbox/.gbrain embed model + NVIDIA key)"
+  step "gbrain-config (verify /sandbox/.gbrain embed model + OpenRouter key)"
   # gbrain >= 0.60 keeps its own config.json (init no longer clobbers it) and
-  # reads NVIDIA_API_KEY from the env, which gbrain-wrapper.sh exports from
+  # reads OPENROUTER_API_KEY from the env, which gbrain-wrapper.sh exports from
   # /sandbox/.nemoclaw/credentials.json (needs creds-sync first). The embed
-  # model is fixed at init/migrate time: nvidia/nemotron-3.5-embed-1b @ 1536
-  # (llama-nemotron-embed-1b-v2 and nemotron-3-embed-1b both 410 since 2026-11).
+  # model is fixed at init/migrate time: openrouter:openai/text-embedding-3-small
+  # @ 1536 since 2026-12-22 (nemotron-3.5-embed-1b/8b DEGRADED, the other NVIDIA
+  # embed models "not found for account").
   # Changing the model is `gbrain migrate embeddings`, never a config edit.
   sshp 'python3 - <<PY
 import json,os
 c=json.load(open("/sandbox/.gbrain/config.json"))
-k=os.path.exists("/sandbox/.nemoclaw/credentials.json") and json.load(open("/sandbox/.nemoclaw/credentials.json")).get("NVIDIA_API_KEY","")
+k=os.path.exists("/sandbox/.nemoclaw/credentials.json") and json.load(open("/sandbox/.nemoclaw/credentials.json")).get("OPENROUTER_API_KEY","")
 print("embedding_model:",c.get("embedding_model"),"dims:",c.get("embedding_dimensions"),"key_set:",bool(k))
 PY'
 }
@@ -364,6 +398,45 @@ cmd_skills_register() {
   fi
   sshp 'openclaw config set skills.load.extraDirs --strict-json "[\"/sandbox/.openclaw-data/skills\"]" 2>&1 | grep -i updated | head -1' >/dev/null
   ok "extraDirs set (gateway restart applies it)"
+}
+
+# Bundled skills and plugins Chad has no use for: each adds text to every
+# prompt. Turned off, not removed (set enabled=true to bring one back). The
+# setting lives in openclaw.json, which a pod wipe resets, so recover reapplies it.
+CHAD_SKILLS_OFF="${CHAD_SKILLS_OFF:-weather node-connect taskflow taskflow-inbox-triage skill-creator healthcheck}"
+CHAD_PLUGINS_OFF="${CHAD_PLUGINS_OFF:-phone-control talk-voice}"
+
+# Prints the skill/plugin keys that are not yet off, e.g. "skills.entries.weather".
+skills_trim_pending() {
+  sshp "python3 -c \"
+import json, sys
+c = json.load(open('/sandbox/.openclaw/openclaw.json'))
+for kind, names in (('skills', sys.argv[1].split()), ('plugins', sys.argv[2].split())):
+    entries = (c.get(kind) or {}).get('entries') or {}
+    for n in names:
+        if (entries.get(n) or {}).get('enabled') is not False:
+            print(kind + '.entries.' + n)
+\" '$CHAD_SKILLS_OFF' '$CHAD_PLUGINS_OFF'" | grep -E '^(skills|plugins)\.entries\.[A-Za-z0-9_-]+$'
+}
+
+cmd_skills_trim() {
+  step "skills-trim (unused bundled skills/plugins off; a wipe resets them)"
+  local pending key n=0
+  pending=$(skills_trim_pending)
+  if [ -z "$pending" ]; then
+    ok "all $(($(wc -w <<<"$CHAD_SKILLS_OFF") + $(wc -w <<<"$CHAD_PLUGINS_OFF"))) already off"
+    return 0
+  fi
+  for key in $pending; do
+    sshp "openclaw config set $key.enabled false 2>&1 | grep -i updated | head -1" >/dev/null
+    n=$((n + 1))
+  done
+  pending=$(skills_trim_pending)
+  if [ -z "$pending" ]; then
+    ok "$n turned off (gateway restart applies it)"
+  else
+    warn "still on: $(tr '\n' ' ' <<<"$pending")"
+  fi
 }
 
 # chad-webui-mcp exposes chad-webui as native webui__* tools; the openwebui
@@ -397,6 +470,14 @@ MEMORY_RUNTIME_DIR=/usr/local/lib/chad-plugins/memory-lancedb
 MEMORY_PLUGIN_PKG="$MEMORY_RUNTIME_DIR/node_modules/@openclaw/memory-lancedb"
 MEMORY_PLUGIN_VERSION=2026.10.5
 MEMORY_DB_CONTAINER=/sandbox/.openclaw/memory/lancedb
+# memory-lancedb's embedder (pod and container mode). Since 2026-12-22 OpenRouter's
+# openai/text-embedding-3-small @ 1536, like gbrain: NVIDIA's nemotron-3.5-embed
+# models answer 400 DEGRADED and its other embed models are not found for the
+# account. The key comes from the sandbox's credentials.json (creds-sync).
+MEMORY_EMBED_MODEL=openai/text-embedding-3-small
+MEMORY_EMBED_BASE=https://openrouter.ai/api/v1
+MEMORY_EMBED_DIMS=1536
+MEMORY_EMBED_KEY=OPENROUTER_API_KEY
 
 memory_runtime_install() {
   if kx "grep -q '\"version\": *\"$MEMORY_PLUGIN_VERSION\"' $MEMORY_PLUGIN_PKG/package.json && test -f $MEMORY_RUNTIME_DIR/node_modules/@lancedb/lancedb-linux-arm64-gnu/lancedb.linux-arm64-gnu.node && echo y" | grep -q y; then
@@ -421,21 +502,28 @@ memory_register_container() {
     bad "memory-lancedb left as is: ${out:-no answer from the sandbox}"
     return 0
   fi
-  # The embedding key is the provider's own value from openclaw.json: in a
-  # container that is OpenShell's stand-in, swapped for the real key at the
-  # proxy (the native NVIDIA profile allows /v1/embeddings). No key is written.
-  out=$(sshp "python3 - <<'PY'
-import json, subprocess
-c = json.load(open('/sandbox/.openclaw/openclaw.json'))
-key = ((c.get('models') or {}).get('providers') or {}).get('inference', {}).get('apiKey')
+  # Same embedder as pod mode (MEMORY_EMBED_*): OpenRouter text-embedding-3-small
+  # @ 1536. NVIDIA's embed models are DEGRADED or not found for the account, so
+  # the inference provider's stand-in key no longer helps. The OpenRouter key is
+  # read inside the container from credentials.json (creds-sync writes it there);
+  # it never crosses the host command line. The gbrain preset's
+  # chad_memory_openrouter_embeddings rule lets node POST /api/v1/embeddings.
+  out=$(sshp "python3 - $MEMORY_EMBED_KEY $MEMORY_EMBED_MODEL $MEMORY_EMBED_BASE $MEMORY_EMBED_DIMS $MEMORY_PLUGIN_PKG $MEMORY_DB_CONTAINER <<'PY'
+import json, os, subprocess, sys
+kname, model, base, dims, pkg, dbpath = sys.argv[1:7]
+key = os.environ.get(kname)
 if not key:
-    print('no inference provider key in openclaw.json'); raise SystemExit
-pkg = '$MEMORY_PLUGIN_PKG'
+    try:
+        key = json.load(open('/sandbox/.nemoclaw/credentials.json')).get(kname)
+    except (OSError, ValueError):
+        key = None
+if not key:
+    print('no ' + kname + ' in the container (run creds-sync)'); raise SystemExit
+c = json.load(open('/sandbox/.openclaw/openclaw.json'))
 p = c.get('plugins') or {}
 paths = list((p.get('load') or {}).get('paths') or [])
-cfg = {'embedding': {'apiKey': key, 'model': 'nvidia/nemotron-3.5-embed-1b',
-       'baseUrl': 'https://integrate.api.nvidia.com/v1', 'dimensions': 2048},
-       'dbPath': '$MEMORY_DB_CONTAINER', 'autoCapture': True, 'autoRecall': True}
+cfg = {'embedding': {'apiKey': key, 'model': model, 'baseUrl': base, 'dimensions': int(dims)},
+       'dbPath': dbpath, 'autoCapture': True, 'autoRecall': True}
 want = {'enabled': True, 'hooks': {'allowConversationAccess': True}, 'config': cfg}
 cur = (p.get('entries') or {}).get('memory-lancedb')
 if pkg in paths and cur == want and (p.get('slots') or {}).get('memory') == 'memory-lancedb':
@@ -460,6 +548,7 @@ cmd_memory_register() {
   # rewrites drop plugin entries, like mcp.servers.webui). It takes the exclusive
   # memory slot from memory-core. Off again from 2026-11-23: NVIDIA retired
   # nemotron-3-embed-1b, and gbrain's config no longer holds the API key.
+  # Empty from 2026-12-19: nemotron-3.5-embed-1b DEGRADED; moved to OpenRouter.
   if [ "$SANDBOX_MODE" = container ]; then
     memory_register_container
     return 0
@@ -471,15 +560,15 @@ cmd_memory_register() {
     return 0
   fi
   cur=$(sshp 'python3 -c "import json;p=json.load(open(\"/sandbox/.openclaw/openclaw.json\")).get(\"plugins\",{});e=p.get(\"entries\",{}).get(\"memory-lancedb\",{});c=e.get(\"config\",{});print(e.get(\"enabled\"),(p.get(\"slots\") or {}).get(\"memory\"),bool(c.get(\"autoCapture\")),c.get(\"embedding\",{}).get(\"model\"))"')
-  if [ "$cur" = "True memory-lancedb True nvidia/nemotron-3.5-embed-1b" ]; then
+  if [ "$cur" = "True memory-lancedb True $MEMORY_EMBED_MODEL" ]; then
     ok "memory-lancedb already enabled"
     return 0
   fi
-  out=$(sshp 'python3 - <<"PY"
-import json, os, subprocess
-k = os.environ.get("NVIDIA_API_KEY") or json.load(open("/sandbox/.nemoclaw/credentials.json"))["NVIDIA_API_KEY"]
-cfg = {"embedding": {"apiKey": k, "model": "nvidia/nemotron-3.5-embed-1b",
-       "baseUrl": "https://integrate.api.nvidia.com/v1", "dimensions": 2048},
+  out=$(sshp "python3 - $MEMORY_EMBED_KEY $MEMORY_EMBED_MODEL $MEMORY_EMBED_BASE $MEMORY_EMBED_DIMS "'<<"PY"
+import json, os, subprocess, sys
+kname, model, base, dims = sys.argv[1:5]
+k = os.environ.get(kname) or json.load(open("/sandbox/.nemoclaw/credentials.json"))[kname]
+cfg = {"embedding": {"apiKey": k, "model": model, "baseUrl": base, "dimensions": int(dims)},
        "dbPath": "/sandbox/.openclaw-data/memory/lancedb",
        "autoCapture": True, "autoRecall": True}
 ok = all(subprocess.run(c, capture_output=True).returncode == 0 for c in (
@@ -533,7 +622,7 @@ cmd_creds_sync() {
   local filtered
   filtered="$(python3 -c "
 import json,sys
-keep=['PROTON_USERNAME','PROTON_PASSWORD','GITHUB_TOKEN','BRAVE_API_KEY','NVIDIA_API_KEY','ANTHROPIC_API_KEY','NEMOCLAW_INVOKER_TOKEN','OPENWEBUI_API_KEY','CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET','CHAD_STATE_REPO','GOOGLE_API_KEY']
+keep=['PROTON_USERNAME','PROTON_PASSWORD','GITHUB_TOKEN','BRAVE_API_KEY','NVIDIA_API_KEY','OPENROUTER_API_KEY','ANTHROPIC_API_KEY','NEMOCLAW_INVOKER_TOKEN','OPENWEBUI_API_KEY','CF_ACCESS_CLIENT_ID','CF_ACCESS_CLIENT_SECRET','CHAD_STATE_REPO','GOOGLE_API_KEY']
 src=json.load(open('$HOST_CREDS'))
 json.dump({k:src[k] for k in keep if k in src}, sys.stdout)
 " 2>/dev/null)"
@@ -585,6 +674,13 @@ cmd_restore_data() {
     return 0
   fi
   warn "overwrites pod workspace state from the chad-state backup"
+  # A wiped pod has the restore script baked into its image, months old: on
+  # 2026-12-19 that copy failed to import the brain, hid why, and exited 0.
+  # Only these two: a full deploy before the restore would be overwritten by it.
+  local f
+  for f in scripts/sandbox-bin/gbrain-wrapper.sh scripts/chad-restore-from-github.sh; do
+    cmd_deploy --file "$f" >/dev/null || warn "could not push $f — the image's older copy will run"
+  done
   local out rc
   # shellcheck disable=SC2016 # expands in the sandbox
   out=$(sshp 'chad-restore-from-github >/tmp/chad-restore.log 2>&1; rc=$?; tail -20 /tmp/chad-restore.log; echo "restore-rc=$rc"')
@@ -633,6 +729,10 @@ cmd_restore_runtime() {
   # 2026-10-14 reboot lost MEMORY.md and 109 daily notes while IDENTITY.md
   # etc. survived). Pull workspace/ once and copy with no-clobber, so live
   # files (today's notes, identity) are never overwritten.
+  # One exception: a persona file that is still OpenClaw's stock template is
+  # not live state. It makes restore-data report "state survived" and blocks
+  # the no-clobber copy, so replace it (2026-12-18: an old full backup unpacked
+  # over /sandbox left stock files that recover then kept).
   # Plus an explicit ALLOWLIST of [runtime-dirs]. NOT the whole section: the
   # backup only adds/updates, never deletes, so a no-clobber copy of agents/,
   # state/experiments/ or skills/ resurrects things removed on purpose (April
@@ -649,9 +749,21 @@ cmd_restore_runtime() {
   curl -fsSL -m 120 -H "Authorization: token $tok" "https://api.github.com/repos/$repo/tarball/main" 2>/dev/null \
     | tar xz -C "$tmpd" --strip-components=1 "${inc[@]}" 2>/dev/null
   if [ -d "$tmpd/workspace" ]; then
+    local swapped
     before=$(sshp 'find /sandbox/.openclaw/workspace -type f | wc -l')
+    # shellcheck disable=SC2016 # expands in the sandbox
     COPYFILE_DISABLE=1 tar czf - --no-xattrs -C "$tmpd" workspace | base64 \
-      | sshin 'rm -rf /tmp/ws-restore && mkdir -p /tmp/ws-restore && base64 -d | tar xzf - -C /tmp/ws-restore && cp -Rn /tmp/ws-restore/workspace/. /sandbox/.openclaw/workspace/ && rm -rf /tmp/ws-restore' >/dev/null
+      | sshin 'rm -rf /tmp/ws-restore && mkdir -p /tmp/ws-restore && base64 -d | tar xzf - -C /tmp/ws-restore && cp -Rn /tmp/ws-restore/workspace/. /sandbox/.openclaw/workspace/; rm -f /tmp/ws-swapped
+        for f in SOUL.md IDENTITY.md USER.md TOOLS.md AGENTS.md; do
+          t=/usr/local/lib/node_modules/openclaw/docs/reference/templates/$f; new=/tmp/ws-restore/workspace/$f; live=/sandbox/.openclaw/workspace/$f
+          [ -r "$t" ] && [ -s "$new" ] && [ -f "$live" ] || continue
+          stock=$(awk "NR==1 && /^---/ {f=1; next} f && /^---/ {f=0; next} !f && (seen || NF) {seen=1; print}" "$t")
+          [ "$(cat "$live")" = "$stock" ] && [ "$(cat "$new")" != "$stock" ] || continue
+          cp "$new" "$live.part" && mv "$live.part" "$live" && echo "$f" >>/tmp/ws-swapped
+        done
+        rm -rf /tmp/ws-restore' >/dev/null
+    swapped=$(sshp 'cat /tmp/ws-swapped 2>/dev/null; rm -f /tmp/ws-swapped' | tr '\n' ' ')
+    [ -n "${swapped// /}" ] && ok "workspace: replaced stock templates with the chad-state copies: $swapped"
     after=$(sshp 'find /sandbox/.openclaw/workspace -type f | wc -l')
     if [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then
       [ "$after" -gt "$before" ] && ok "workspace: restored $((after - before)) missing files (no-clobber)" || ok "workspace: nothing missing"
@@ -720,6 +832,18 @@ cmd_memory_restore() {
     ok "${out##*\] }"
   else
     warn "${out##*\] } (continuing)"
+  fi
+}
+
+cmd_brain_restore() {
+  step "brain-restore (gbrain cold copy from ~/.nemoclaw/backups/memory when the brain is still empty)"
+  local out
+  if out=$(CHAD_SANDBOX_MODE="$SANDBOX_MODE" CHAD_SANDBOX_CONTAINER="$SANDBOX_CONTAINER" \
+    CHAD_DOCKER_HOST="$DOCKER_HOST" CHAD_K8S_NS="$K8S_NS" CHAD_POD="$POD" \
+    bash "$HERE/chad-memory-backup.sh" restore-gbrain --if-empty 2>&1); then
+    ok "${out##*\] }"
+  else
+    bad "${out##*\] }"
   fi
 }
 
@@ -820,6 +944,51 @@ cmd_inbox_prune() {
   "
 }
 
+# embed_verdict HTTP_CODE BODY -> "ok", or "HTTP <code>: <detail>" for a failed
+# embeddings call (NVIDIA puts the reason in .detail, OpenAI in .error.message).
+embed_verdict() {
+  [ "$1" = 200 ] && {
+    echo ok
+    return 0
+  }
+  printf 'HTTP %s: %s\n' "${1:-none}" "$(python3 -c 'import json,sys
+try: b = json.loads(sys.argv[1])
+except ValueError: b = {}
+e = b.get("error")
+print(str(b.get("detail") or (e.get("message") if isinstance(e, dict) else e) or "no detail")[:120])' "$2" 2>/dev/null)"
+  return 1
+}
+
+# memory_embed_probe -> embed_verdict for one call to memory-lancedb's own
+# embedding model, made from the Mac with that provider's key, shaped as the plugin
+# sends it (dimensions, and input_type=query for nemotron-3.5-embed). Without
+# embeddings the plugin can neither store nor recall: on 2026-12-19..22 NVIDIA
+# answered 400 "DEGRADED function cannot be invoked" and LanceDB stayed empty.
+memory_embed_probe() {
+  local cfg model base dims key body out
+  cfg=$(sshp "python3 -c \"import json;e=json.load(open('/sandbox/.openclaw/openclaw.json')).get('plugins',{}).get('entries',{}).get('memory-lancedb',{}).get('config',{}).get('embedding') or {};print(e.get('model',''),e.get('baseUrl',''),e.get('dimensions',''))\"" 2>/dev/null)
+  read -r model base dims <<<"$cfg"
+  [ -n "$model" ] && [ -n "$base" ] || {
+    echo "no memory-lancedb embedding config"
+    return 1
+  }
+  local kname=NVIDIA_API_KEY
+  case "$base" in *openrouter.ai*) kname=OPENROUTER_API_KEY ;; esac
+  key=$(python3 -c "import json;print(json.load(open('$HOST_CREDS')).get('$kname',''))" 2>/dev/null)
+  [ -n "$key" ] || {
+    echo "no $kname in host creds"
+    return 1
+  }
+  body=$(python3 -c 'import json,sys
+m, d = sys.argv[1], sys.argv[2]
+p = {"model": m, "input": ["doctor probe"]}
+if d.isdigit(): p["dimensions"] = int(d)
+if "nemotron-3.5-embed" in m: p["input_type"] = "query"
+print(json.dumps(p))' "$model" "$dims")
+  out=$(curl -s -m 30 -w '\n%{http_code}' -H "Authorization: Bearer $key" -H 'Content-Type: application/json' "${base%/}/embeddings" -d "$body" 2>/dev/null)
+  embed_verdict "$(printf '%s\n' "$out" | tail -1)" "$(printf '%s\n' "$out" | sed '$d')"
+}
+
 cmd_doctor() {
   step "doctor — Chad health (read-only)"
   # shim
@@ -880,12 +1049,40 @@ cmd_doctor() {
   else
     ok "gbrain: $gh · $gpages pages · ${gcov}% embedded"
   fi
+  # nightly workspace → brain sync: it failed for 8 of 9 pages from 2026-11-25
+  # to 2026-12-19 and only the memory journal said so. Last run, today or yesterday.
+  local nsync
+  # shellcheck disable=SC2016 # expands in the sandbox
+  nsync=$(sshp 'cd /sandbox/.openclaw/workspace/memory 2>/dev/null && for d in "$(date -u +%F)" "$(date -u -d yesterday +%F)"; do grep -q "^## Brain maintenance" "$d.md" 2>/dev/null || continue; awk "/^## Brain maintenance/{n=0} /^  FAILED: /{n++} END{print \"failed=\" n+0}" "$d.md"; break; done')
+  case "$nsync" in
+    *failed=0*) ok "nightly brain sync: last run wrote every page" ;;
+    *failed=*) bad "nightly brain sync: ${nsync##*failed=} page(s) not written in the last run (chad-gbrain-dream)" ;;
+    *) warn "nightly brain sync: no run today or yesterday (gbrain-dream cron)" ;;
+  esac
   # long-term memory backups (scripts/chad-memory-backup.sh)
   local mb
   if mb=$(bash "$HERE/chad-memory-backup.sh" status 2>&1); then
     ok "memory backups: $(printf '%s' "$mb" | head -2 | tr '\n' ';' | sed 's/;$//')"
   else
     warn "memory backups overdue: $(printf '%s' "$mb" | head -2 | tr '\n' ';' | sed 's/;$//') (launchd dev.nemoclaw.chad-memory-backup)"
+  fi
+  # A fresh backup of an empty store is still no memory: say why it is empty.
+  if printf '%s' "$mb" | grep -q 'EMPTY (0 memories)'; then
+    local emb
+    emb=$(memory_embed_probe)
+    if [ "$emb" = ok ]; then
+      warn "LanceDB holds 0 memories but its embedding model answers — capture is not storing (gateway log: memory-lancedb)"
+    else
+      bad "LanceDB holds 0 memories: its embedding model fails ($emb) — no capture or recall until it answers or the model is switched"
+    fi
+  fi
+  # startup workspace files: a wipe or onboard can leave OpenClaw's stock templates (scripts/chad-memory-audit.sh)
+  local tmpl
+  tmpl=$(bash "$HERE/chad-memory-audit.sh" bootstrap 2>/dev/null | grep 'STOCK TEMPLATE' | sed -E 's/.*bootstrap: ([A-Z]+\.md).*/\1/' | tr '\n' ' ')
+  if [ -n "$tmpl" ]; then
+    warn "workspace files still OpenClaw's stock templates: $tmpl(chad-ops memory-audit)"
+  else
+    ok "workspace persona files filled in"
   fi
   # binaries
   local drift
@@ -903,10 +1100,28 @@ cmd_doctor() {
   # proton-tool wrapper (email-check cron + proton-calendar skill)
   if kx 'head -c2 /usr/local/bin/proton-tool' | grep -q '^#!'; then ok "proton-tool wrapper installed"; else bad "proton-tool is the raw binary — email/calendar broken (run: chad-ops proton-wrap)"; fi
   # The pre-2026-10-14 build hard-codes web-mail@5.0.36, which Proton rejects (422
-  # "out of date"). Not swappable in place (OpenShell fingerprints binaries at
-  # sandbox creation), so it lands with the cutover image. No login here: SRP
-  # logins are rate-limited and can trigger a CAPTCHA.
-  if kx 'grep -a -c PROTON_APP_VERSION /usr/local/bin/proton-tool-bin' | grep -q '^[1-9]'; then ok "proton-tool-bin is a current build"; else bad "proton-tool-bin is the retired web-mail@5.0.36 build — Proton rejects it, email/calendar down (fix ships with the cutover)"; fi
+  # "out of date"). proton-wrap swaps in the cached current build, which works
+  # only before the first Proton call in a fresh container: OpenShell pins each
+  # egress binary's hash on first use, and a later swap is denied ("binary
+  # integrity check failed", seen 2026-12-17). Once the old build is pinned,
+  # only a container restart clears it. No login here: SRP logins are
+  # rate-limited and can trigger a CAPTCHA.
+  if kx 'grep -a -c PROTON_APP_VERSION /usr/local/bin/proton-tool-bin' | grep -q '^[1-9]'; then ok "proton-tool-bin is a current build"; else bad "proton-tool-bin is the retired web-mail@5.0.36 build — Proton rejects it, email/calendar down (run: chad-ops proton-wrap)"; fi
+  # Last email sweep, from chad-mail-check's status file (the cron run itself
+  # reads "ok" even when Proton failed).
+  local es
+  es=$(kx 'cat /sandbox/.openclaw/workspace/state/email-status.json 2>/dev/null' | python3 -c '
+import json, sys
+try:
+    s = json.load(sys.stdin)
+except Exception:
+    print("none"); sys.exit()
+print(("ok " if s.get("ok") else "fail ") + s.get("ts", "?") + " " + (s.get("reason") or ""))' 2>/dev/null)
+  case "$es" in
+    ok\ *) ok "email sweep OK (last ${es#ok })" ;;
+    fail\ *) bad "email sweep failing: ${es#fail }" ;;
+    *) warn "no email sweep recorded yet (email-check cron)" ;;
+  esac
   # gh auth (github/gh-issues skills shell out to gh)
   local ghw
   ghw=$(sshp 'env -u GH_TOKEN -u GITHUB_TOKEN gh api user --jq .login 2>/dev/null')
@@ -926,10 +1141,10 @@ cmd_doctor() {
     [ "$(kx "grep -c 'nemoclaw: operator-aware memory' /usr/local/lib/node_modules/openclaw/dist/extensions/memory-lancedb/index.js")" = 1 ] \
       && ok "memory capture patch in place" || bad "memory capture patch missing — chats are not saved (run: chad-ops memory-register, then restart-gateway)"
   fi
-  # gbrain embed config (NVIDIA key, not clobbered)
+  # gbrain embed config (OpenRouter key in the pod, model not clobbered)
   local ek
-  ek=$(sshp "python3 -c \"import json;c=json.load(open('/sandbox/.gbrain/config.json'));k=json.load(open('/sandbox/.nemoclaw/credentials.json')).get('NVIDIA_API_KEY','');print('y' if k and 'nemotron-3.5-embed' in str(c.get('embedding_model','')) else 'n')\"" 2>/dev/null)
-  [ "$ek" = "y" ] && ok "gbrain embed config OK (NVIDIA nemotron-3.5)" || bad "gbrain embed model/key wrong → embeds 410/401 (run: chad-ops gbrain-config)"
+  ek=$(sshp "python3 -c \"import json;c=json.load(open('/sandbox/.gbrain/config.json'));k=json.load(open('/sandbox/.nemoclaw/credentials.json')).get('OPENROUTER_API_KEY','');print('y' if k and str(c.get('embedding_model','')) == '$GBRAIN_EMBED_MODEL' else 'n')\"" 2>/dev/null)
+  [ "$ek" = "y" ] && ok "gbrain embed config OK ($GBRAIN_EMBED_MODEL)" || bad "gbrain embed model/key wrong → embeds fail (run: chad-ops creds-sync, then chad-ops gbrain-config)"
   # inbox noise today
   local errs
   errs=$(sshp "grep \$(date -u +%Y-%m-%d) '$INBOX' 2>/dev/null | grep -c '\"severity\":\"error\"'")
@@ -1212,12 +1427,14 @@ cmd_recover() {
   # The deploy after restore still wins over stale restored bin/.
   [ "$SANDBOX_MODE" = container ] && { cmd_deploy || true; }
   cmd_restore_data
+  cmd_brain_restore   # only if the chad-state import left the brain empty
   cmd_restore_runtime # small config files restore-data skips when the brain survived
-  # No gbrain-dims here: the current embedder (nemotron-3.5-embed-1b) uses 1536,
-  # and forcing vector(2048) would break it.
+  # No gbrain-dims here: the current embedder (OpenRouter text-embedding-3-small)
+  # uses 1536, and forcing vector(2048) would break it.
   cmd_deploy || true
   cmd_bonjour_off     # before gateway restart: stops the ~20s crash loop
   cmd_skills_register # before gateway restart: loads Chad's custom skills
+  cmd_skills_trim     # before gateway restart: unused bundled skills/plugins off
   cmd_mcp_register    # before gateway restart: loads the webui__* MCP tools
   cmd_memory_restore  # before register and restart: LanceDB is not in chad-state
   cmd_memory_register # before gateway restart: lancedb auto-recall/capture
@@ -1255,6 +1472,7 @@ main() {
     gbrain-fix) cmd_gbrain_fix ;;
     restart-shim) cmd_restart_shim ;;
     restart-gateway) cmd_restart_gateway ;;
+    skills-trim) cmd_skills_trim ;;
     creds-sync) cmd_creds_sync ;;
     gh-auth) cmd_gh_auth ;;
     proton-wrap) cmd_proton_wrap ;;
@@ -1268,6 +1486,8 @@ main() {
     chat-prune) cmd_chat_prune ;;
     memory-register) cmd_memory_register ;;
     memory-restore) cmd_memory_restore ;;
+    brain-restore) cmd_brain_restore ;;
+    memory-audit) bash "$HERE/chad-memory-audit.sh" "$@" ;;
     bonjour-off) cmd_bonjour_off ;;
     gbrain-config) cmd_gbrain_config ;;
     skills-register) cmd_skills_register ;;

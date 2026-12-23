@@ -34,10 +34,11 @@ MIN_BUDGET="$MIN_BUDGET_FALLBACK"
 if [ -r "$PROFILES_FILE" ]; then
   MIN_BUDGET="$(python3 -c "import json; p=json.load(open('${PROFILES_FILE}')).get('profiles',{}).get('email-check',{}); print(p.get('minBudgetTokens', ${MIN_BUDGET_FALLBACK}))" 2>/dev/null || echo "${MIN_BUDGET_FALLBACK}")"
 fi
-MEMORY_FILE="$(/usr/local/bin/chad-ensure-today-memory)"
+MEMORY_FILE="${CHAD_MEMORY_FILE:-$(/usr/local/bin/chad-ensure-today-memory)}"
 TS="$(date -u +%FT%TZ)"
 
-WORKSPACE_STATE="/sandbox/.openclaw/workspace/state"
+WORKSPACE_STATE="${CHAD_WORKSPACE_STATE:-/sandbox/.openclaw/workspace/state}"
+PROTON_TOOL="${CHAD_PROTON_TOOL:-/usr/local/bin/proton-tool}"
 HANDLED_LOG="${WORKSPACE_STATE}/mail-handled.jsonl"
 mkdir -p "$WORKSPACE_STATE"
 touch "$HANDLED_LOG"
@@ -71,17 +72,85 @@ fi
 # can decay; clear the breaker on the first successful sweep.
 BREAKER_FILE="${WORKSPACE_STATE}/proton-backoff.json"
 BACKOFF_SECS="${CHAD_PROTON_BACKOFF_SECS:-7200}"
+
+# ── Sweep status (read by the host watchdog and `chad-ops doctor`) ──
+# From 2026-10 to 2026-12 Proton rejected every login (Code 5003), but this
+# script exited 0 and pasted the error where the inbox goes, so email-check
+# reported "total=0" and the cron run "ok" for two months, while ~20 blocks
+# of error logs a day went into memory. Now every sweep records its outcome
+# here, a failure exits non-zero with a one-line reason, and memory gets one
+# line when a failure starts or changes (and one when it recovers).
+STATUS_FILE="${CHAD_EMAIL_STATUS_FILE:-${WORKSPACE_STATE}/email-status.json}"
+mkdir -p "$(dirname "$STATUS_FILE")" 2>/dev/null || true
+
+# mail_fail_reason FILE: one line saying why a proton-tool call failed.
+mail_fail_reason() {
+  if grep -q 'Code=5003' "$1" 2>/dev/null; then
+    echo "Proton rejects this proton-tool build as out of date (Code 5003); run chad-ops proton-wrap on the host"
+  elif grep -qE 'Code=9001|verify\.proton\.me' "$1" 2>/dev/null; then
+    echo "Proton wants a CAPTCHA; an operator must run proton-tool whoami and open the link"
+  elif grep -qE 'Post "https://[^"]+": Forbidden' "$1" 2>/dev/null; then
+    # A bare "Forbidden" with no Proton status/Code is the sandbox egress proxy
+    # refusing the CONNECT (2026-12-17: OpenShell's binary pin still held the
+    # old proton-tool-bin hash), not Proton.
+    echo "the sandbox proxy refused the connection before it reached Proton (OpenShell binary pin or policy; see /var/log/openshell.*.log)"
+  elif grep -q 'Forbidden' "$1" 2>/dev/null; then
+    echo "Proton is rate-limiting logins (Forbidden)"
+  elif grep -q 'must be set' "$1" 2>/dev/null; then
+    echo "Proton credentials missing in the sandbox; run chad-ops creds-sync on the host"
+  else
+    grep -v '^\s*$' "$1" 2>/dev/null | tail -1 | cut -c1-160
+  fi
+}
+
+# record_status ok|failed REASON: update the status file; print "new" when
+# the state or reason changed since the last sweep (so memory notes it).
+record_status() {
+  python3 - "$STATUS_FILE" "$1" "$2" "$TS" <<'PY'
+import json, sys
+path, state, reason, ts = sys.argv[1:5]
+try:
+    old = json.load(open(path))
+except Exception:
+    old = {}
+ok = state == "ok"
+new = {
+    "ts": ts,
+    "ok": ok,
+    "reason": "" if ok else reason,
+    "consecutive_failures": 0 if ok else int(old.get("consecutive_failures", 0)) + 1,
+    "last_ok": ts if ok else old.get("last_ok", ""),
+    "failing_since": "" if ok else (old.get("failing_since") or ts),
+}
+tmp = path + ".tmp"
+json.dump(new, open(tmp, "w"))
+import os
+os.replace(tmp, path)
+changed = old.get("ok", True) != ok or (not ok and old.get("reason") != reason)
+print(("new" if changed else "same") + " " + str(old.get("consecutive_failures", 0)))
+PY
+}
+
+# fail_sweep REASON: record, note in memory if new, report, exit 2.
+fail_sweep() {
+  local reason="$1" seen
+  seen="$(record_status failed "$reason")"
+  if [ "${seen%% *}" = "new" ]; then
+    {
+      echo ""
+      echo "## Mail check FAILED — ${TS}"
+      echo "${reason}. Email and calendar are down until this is fixed; later identical failures are not repeated here (see ${STATUS_FILE})."
+    } >>"$MEMORY_FILE"
+  fi
+  echo "chad-mail-check: FAILED ${reason}"
+  exit 2
+}
+
 if [ -f "$BREAKER_FILE" ]; then
   last_fail="$(python3 -c "import json; print(json.load(open('${BREAKER_FILE}')).get('last_fail_epoch',0))" 2>/dev/null || echo 0)"
   now_epoch="$(date +%s)"
   if [ $((now_epoch - ${last_fail:-0})) -lt "$BACKOFF_SECS" ]; then
-    {
-      echo ""
-      echo "## Mail check skipped (proton backoff) — ${TS}"
-      echo "Last Forbidden $(((now_epoch - ${last_fail:-0}) / 60))m ago; retrying after $((BACKOFF_SECS / 60))m."
-    } >>"$MEMORY_FILE"
-    echo "skipped: proton backoff active"
-    exit 0
+    fail_sweep "Proton calls paused for $((BACKOFF_SECS / 60))m after a Forbidden $(((now_epoch - ${last_fail:-0}) / 60))m ago (Proton rate limit or the sandbox proxy; see /var/log/openshell.*.log)"
   fi
 fi
 
@@ -90,7 +159,7 @@ SENT="$(mktemp)"
 HANDLED_VIEW="$(mktemp)"
 
 # Inbox sweep — unread only so the classifier never misses new messages regardless of inbox size.
-if /usr/local/bin/proton-tool mail --unread >"$INBOX" 2>&1; then
+if "$PROTON_TOOL" mail --unread >"$INBOX" 2>&1; then
   INBOX_STATUS="ok"
 else
   INBOX_STATUS="FAILED (exit $?)"
@@ -102,6 +171,13 @@ if grep -q "Forbidden" "$INBOX" 2>/dev/null; then
 elif [ "$INBOX_STATUS" = "ok" ]; then
   rm -f "$BREAKER_FILE"
 fi
+if [ "$INBOX_STATUS" != "ok" ]; then
+  reason="$(mail_fail_reason "$INBOX")"
+  rm -f "$INBOX" "$SENT" "$HANDLED_VIEW"
+  fail_sweep "${reason:-proton-tool mail ${INBOX_STATUS}}"
+fi
+prev_failures="$(record_status ok "")"
+prev_failures="${prev_failures#* }"
 
 # Sent sweep (7-day window). Skipped when the inbox sweep just tripped
 # the breaker — each extra attempt is 4 more SRP hits against an active
@@ -109,7 +185,7 @@ fi
 if [ -f "$BREAKER_FILE" ]; then
   SENT_STATUS="skipped (proton backoff)"
   echo "(skipped — proton backoff active)" >"$SENT"
-elif /usr/local/bin/proton-tool sent --days=7 --limit=30 >"$SENT" 2>&1; then
+elif "$PROTON_TOOL" sent --days=7 --limit=30 >"$SENT" 2>&1; then
   SENT_STATUS="ok"
 else
   SENT_STATUS="FAILED (exit $?)"
@@ -144,6 +220,23 @@ for _, e in rows[:30]:
     inrep = (e.get("in_reply_to") or "")[:20]
     print(f"- [{e.get('ts')}] {e.get('action')} to={target} subject={subj!r} in_reply_to={inrep}")
 PY
+
+if [ "${prev_failures:-0}" -gt 0 ] 2>/dev/null; then
+  {
+    echo ""
+    echo "## Mail check recovered — ${TS}"
+    echo "Proton mail works again after ${prev_failures} failed sweeps."
+  } >>"$MEMORY_FILE"
+fi
+
+# Nothing unread: the status file records the sweep; an hourly "empty inbox"
+# block (plus the same 7-day sent list each time) only crowds Chad's memory.
+if ! grep -q '^Inbox (' "$INBOX"; then
+  cat "$INBOX"
+  rm -f "$INBOX" "$SENT" "$HANDLED_VIEW"
+  echo "chad-mail-check: inbox has no unread mail (status in ${STATUS_FILE})"
+  exit 0
+fi
 
 {
   echo ""

@@ -5,6 +5,8 @@
 
 Chad runs gbrain v0.60.767.0, the upstream release. Upstream now has a native `nvidia:` embedding recipe: it reads `NVIDIA_API_KEY`, sends `input_type` passage/query correctly, and passes `dimensions`. The old source overlays (`embedding.ts`, `pglite-schema.ts`, which made the v0.14 embedder configurable through env vars) are retired.
 
+**Current embedder (since 2026-12-22):** `openrouter:openai/text-embedding-3-small` at 1536 dimensions, through gbrain's native `openrouter` recipe with `OPENROUTER_API_KEY`. None of NVIDIA's hosted embedding models worked for Chad's account: nemotron-3.5-embed-1b and -8b answered 400 "DEGRADED function cannot be invoked", and the other listed models answered "Not found for account". The nemotron-3.5 patch below stays, so a move back to NVIDIA is one `gbrain migrate embeddings --to nvidia:nvidia/nemotron-3.5-embed-1b --dim 1536` once those models answer again.
+
 ## `0001-nvidia-nemotron-3.5-embed.patch`
 
 This patch adds `nvidia/nemotron-3.5-embed-1b` and `nvidia/nemotron-3.5-embed-8b` to the NVIDIA recipe (`src/core/ai/recipes/nvidia.ts`) and to its dimension tables (`src/core/ai/dims.ts`). It changes data only, and the upstream recipe tests pass with it applied.

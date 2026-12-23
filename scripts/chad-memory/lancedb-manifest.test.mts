@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { manifest } from "./lancedb-manifest.mts";
+import { loadLanceDb, manifest } from "./lancedb-manifest.mts";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const work = mkdtempSync(join(tmpdir(), "chad-manifest-"));
@@ -100,4 +100,24 @@ test("runs when piped to node as the backup job sends it", () => {
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout.trim().split("\n").pop() ?? "{}");
   assert.equal(out.rows, 1);
+});
+
+test("a runtime .js that exports loadLanceDbModule is called for LanceDB", async () => {
+  const lance = fakeLance({ memories: [{ id: "a", text: "" }] });
+  let seen = "";
+  const db = await loadLanceDb("/opt/x/memory-lancedb/lancedb-runtime.js", async (spec) => {
+    seen = spec;
+    return { loadLanceDbModule: async () => lance };
+  });
+  assert.equal(seen, "file:///opt/x/memory-lancedb/lancedb-runtime.js");
+  assert.equal((await manifest(db, "/x")).rows, 1);
+});
+
+test("a .js module without the loader is used as LanceDB itself", async () => {
+  const lance = fakeLance({ t: [] });
+  const db = await loadLanceDb(
+    "/opt/lance.mjs",
+    async () => lance as unknown as Record<string, unknown>,
+  );
+  assert.equal(db, lance);
 });

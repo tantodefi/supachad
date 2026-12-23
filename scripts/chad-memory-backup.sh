@@ -13,6 +13,8 @@
 #   chad-memory-backup.sh status      newest backup ages; exit 1 when one is overdue
 #   chad-memory-backup.sh restore-lancedb [--if-empty] [SNAPSHOT_DIR]
 #                                     put a snapshot back (recover runs it with --if-empty)
+#   chad-memory-backup.sh restore-gbrain [--if-empty] [SNAPSHOT_DIR]
+#                                     same for gbrain; the brain it replaces is kept beside it
 #
 # The pod is read as the sandbox user. Only the LanceDB directory and
 # brain.pglite are copied: never credentials, identity, devices or config. A
@@ -32,7 +34,16 @@ REPO="${CHAD_MEMORY_BACKUP_REPO:-tantodefi/chad-memory-backups}"
 RECIPIENT_FILE="${CHAD_MEMORY_BACKUP_RECIPIENT:-$ROOT/age-recipient.txt}"
 OPENCLAW_JSON=/sandbox/.openclaw/openclaw.json
 GBRAIN_DIR=/sandbox/.gbrain
+# Where chad-ops memory-register puts LanceDB. recover restores LanceDB before
+# that step has written dbPath to a wiped openclaw.json.
+LANCEDB_DEFAULT_PATH=/sandbox/.openclaw-data/memory/lancedb
+# The embedder a snapshot's vectors come from. Each snapshot's manifest records
+# it since 2026-12-22; older ones name none and were all made with nemotron
+# (NVIDIA), so that is the fallback. A restore must label the brain with the
+# model its vectors came from, or search compares vectors of two models.
+GBRAIN_LEGACY_EMBED_MODEL=nvidia:nvidia/nemotron-3.5-embed-1b GBRAIN_LEGACY_EMBED_DIMS=1536
 LANCEDB_MODULE_DIRS="/usr/local/lib/chad-plugins/memory-lancedb /sandbox/.openclaw/plugin-runtimes/memory-lancedb /sandbox/.openclaw/plugin-runtime-deps"
+LANCEDB_RUNTIME_DIRS="/usr/local/lib/chad-plugins/memory-lancedb /usr/local/lib/node_modules/openclaw/dist/extensions/memory-lancedb /sandbox/.openclaw/plugin-runtimes/memory-lancedb"
 # Retention (docs/design/chad-memory-backup-plan.md#retention).
 KEEP_HOURLY="${KEEP_HOURLY:-48}" KEEP_DAILY="${KEEP_DAILY:-30}" KEEP_MONTHLY="${KEEP_MONTHLY:-12}"
 KEEP_GBRAIN_WEEKLY="${KEEP_GBRAIN_WEEKLY:-8}"
@@ -72,6 +83,11 @@ safe_path() { [[ "$1" =~ ^/sandbox/[A-Za-z0-9._/-]+$ ]] && [[ "$1" != *..* ]]; }
 # The LanceDB library may sit outside /sandbox (/usr/local/lib/chad-plugins).
 safe_abs() { [[ "$1" =~ ^/[A-Za-z0-9._/@-]+$ ]] && [[ "$1" != *..* ]]; }
 
+# lancedb_embed_model -> memory-lancedb's embedding model in openclaw.json, or nothing.
+lancedb_embed_model() {
+  px "python3 -c 'import json; c = json.load(open(\"$OPENCLAW_JSON\")); print(((c.get(\"plugins\") or {}).get(\"entries\", {}).get(\"memory-lancedb\", {}).get(\"config\", {}).get(\"embedding\") or {}).get(\"model\", \"\"))'" 2>/dev/null | tail -1
+}
+
 lancedb_path() {
   local p
   p=$(px "python3 -c 'import json; c = json.load(open(\"$OPENCLAW_JSON\")); print(c[\"plugins\"][\"entries\"][\"memory-lancedb\"][\"config\"][\"dbPath\"])'" 2>/dev/null | tail -1)
@@ -80,8 +96,13 @@ lancedb_path() {
   echo "$p"
 }
 
+# The @lancedb/lancedb package if one is installed; otherwise the plugin's own
+# lancedb-runtime.js, which is how newer openclaw images ship LanceDB.
 lancedb_module() {
-  px "find $LANCEDB_MODULE_DIRS -maxdepth 7 -type d -path '*/node_modules/@lancedb/lancedb' 2>/dev/null | head -1" 2>/dev/null | tail -1
+  local m
+  m=$(px "find $LANCEDB_MODULE_DIRS -maxdepth 7 -type d -path '*/node_modules/@lancedb/lancedb' 2>/dev/null | head -1" 2>/dev/null | tail -1)
+  [ -n "$m" ] || m=$(px "find $LANCEDB_RUNTIME_DIRS -maxdepth 5 -type f -path '*memory-lancedb*' -name lancedb-runtime.js 2>/dev/null | head -1" 2>/dev/null | tail -1)
+  echo "$m"
 }
 
 # Fingerprint: every file's path and size. A new LanceDB version adds files.
@@ -128,7 +149,13 @@ cmd_lancedb() {
   }
   last=$(cat "$ROOT/state/lancedb.fingerprint" 2>/dev/null)
   if [ "$force" != --force ] && [ "$fp" = "$last" ]; then
-    log "lancedb: unchanged since the last snapshot — skipped"
+    # An empty store never changes either: say so instead of "unchanged"
+    # (2026-12-19 to 12-22 this hid that nothing was being stored).
+    if [ "$(newest_lancedb_rows)" = 0 ]; then
+      log "lancedb: still empty (0 memories) — nothing to snapshot; memory capture is storing nothing"
+    else
+      log "lancedb: unchanged since the last snapshot — skipped"
+    fi
     return 0
   fi
   ts=$(stamp)
@@ -149,12 +176,20 @@ cmd_lancedb() {
   rows=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("rows", ""))' "$man" 2>/dev/null)
   write_manifest "$out" lancedb created_at="\"$ts\"" db_path="\"$db\"" top="\"$top\"" \
     fingerprint="\"$fp\"" tar_sha256="\"$(sha "$out/lancedb.tar.gz")\"" \
-    tar_bytes="$(wc -c <"$out/lancedb.tar.gz" | tr -d ' ')" lancedb="$man"
+    tar_bytes="$(wc -c <"$out/lancedb.tar.gz" | tr -d ' ')" lancedb="$man" \
+    embedding_model="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] or None))' "$(lancedb_embed_model)")"
   echo "$fp" >"$ROOT/state/lancedb.fingerprint"
   log "lancedb: snapshot $ts ($(wc -c <"$out/lancedb.tar.gz" | tr -d ' ') bytes, rows=${rows:-unknown})"
 }
 
 newest() { find "$ROOT/$1" -mindepth 1 -maxdepth 1 -type d -name '20*Z' 2>/dev/null | LC_ALL=C sort | tail -1; }
+# newest_lancedb_rows -> rows in the newest LanceDB snapshot: 0 for an empty
+# store (no table counts as 0), empty when the manifest does not say.
+newest_lancedb_rows() {
+  local d
+  d=$(newest lancedb)
+  [ -n "$d" ] && [ -f "$d/manifest.json" ] && manifest_get "$d/manifest.json" lancedb.rows
+}
 age_min() { # minutes since a 20YYMMDDTHHMMSSZ directory name
   local t
   t=$(python3 -c 'import calendar,sys,time; print(calendar.timegm(time.strptime(sys.argv[1], "%Y%m%dT%H%M%SZ")))' "$(basename "$1")" 2>/dev/null) || return 1
@@ -181,9 +216,20 @@ exit \$rc" >"$out/gbrain.tar.gz" 2>/dev/null || ! tar_only_under "$out/gbrain.ta
   stats=$(px "timeout 180 gbrain stats 2>/dev/null" 2>/dev/null)
   pages=$(printf '%s\n' "$stats" | awk '/^Pages:/{print $2}')
   chunks=$(printf '%s\n' "$stats" | awk '/^Chunks:/{print $2}')
+  # An empty brain means a wiped sandbox, not a backup: kept as the newest copy
+  # it would be what the next restore picks.
+  if [ "$pages" = 0 ]; then
+    warn "gbrain: the brain is empty (0 pages) — not kept as a snapshot"
+    rm -rf "$out"
+    return 1
+  fi
+  local emodel edims
+  read -r emodel edims <<<"$(px "python3 -c \"import json;c=json.load(open('$GBRAIN_DIR/config.json'));print(c.get('embedding_model',''),c.get('embedding_dimensions',''))\"" 2>/dev/null | tail -1)"
+  [[ "$edims" =~ ^[0-9]+$ ]] || edims=null
   write_manifest "$out" gbrain created_at="\"$ts\"" top='"brain.pglite"' \
     tar_sha256="\"$(sha "$out/gbrain.tar.gz")\"" tar_bytes="$(wc -c <"$out/gbrain.tar.gz" | tr -d ' ')" \
-    pages="${pages:-null}" chunks="${chunks:-null}"
+    pages="${pages:-null}" chunks="${chunks:-null}" \
+    embedding_model="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] or None))' "$emodel")" embedding_dimensions="$edims"
   log "gbrain: snapshot $ts ($(wc -c <"$out/gbrain.tar.gz" | tr -d ' ') bytes, pages=${pages:-unknown})"
 }
 
@@ -319,7 +365,8 @@ cmd_status() {
     # An unchanged LanceDB is skipped, so judge freshness by the last check too.
     local chk
     chk=$(find "$ROOT/state/lancedb.checked" -mmin -"$MAX_LANCEDB_AGE_MIN" 2>/dev/null)
-    echo "lancedb: newest $(basename "$d") (${m} min ago)$([ -n "$chk" ] && echo ', checked recently')"
+    # Fresh is not healthy: an empty store is backed up on time too.
+    echo "lancedb: newest $(basename "$d") (${m} min ago)$([ -n "$chk" ] && echo ', checked recently')$([ "$(newest_lancedb_rows)" = 0 ] && echo ', EMPTY (0 memories)')"
     [ "$m" -le "$MAX_LANCEDB_AGE_MIN" ] || [ -n "$chk" ] || rc=1
   fi
   d=$(newest gbrain)
@@ -358,10 +405,13 @@ cmd_restore_lancedb() {
     case "$1" in --if-empty) if_empty=1 ;; *) snap="$1" ;; esac
     shift
   done
-  db=$(lancedb_path) || {
-    warn "restore: dbPath not found in openclaw.json"
-    return 1
-  }
+  if ! db=$(lancedb_path); then
+    if px "grep -q '\"dbPath\"' '$OPENCLAW_JSON'" 2>/dev/null; then
+      warn "restore: dbPath in openclaw.json is not a plain /sandbox path"
+      return 1
+    fi
+    db=$LANCEDB_DEFAULT_PATH
+  fi
   mod=$(lancedb_module)
   rows=$(lancedb_rows "$mod" "$db")
   if [ -n "$if_empty" ] && [ -n "$rows" ] && [ "$rows" -gt 0 ]; then
@@ -385,6 +435,16 @@ cmd_restore_lancedb() {
     warn "restore: $(basename "$snap") does not match its manifest hash — refused"
     return 1
   fi
+  # Vectors from another embedding model cannot be searched with this one
+  # (2026-12-22: nemotron 2048d -> OpenRouter text-embedding-3-small 1536d).
+  # Snapshots from before then name no model and are let through.
+  local smodel cmodel
+  smodel=$(manifest_get "$snap/manifest.json" embedding_model)
+  cmodel=$(lancedb_embed_model)
+  if [ -n "$smodel" ] && [ -n "$cmodel" ] && [ "$smodel" != "$cmodel" ]; then
+    warn "restore: $(basename "$snap") was embedded with $smodel, the plugin now uses $cmodel — refused"
+    return 1
+  fi
   top=$(manifest_get "$snap/manifest.json" top)
   [[ "$top" =~ ^[A-Za-z0-9._-]+$ ]] && tar_only_under "$snap/lancedb.tar.gz" "$top" || {
     warn "restore: $(basename "$snap") holds unexpected paths — refused"
@@ -406,6 +466,91 @@ mv \"\$t/$top\" \"\$parent/\$name\"; rmdir \"\$t\"" <"$snap/lancedb.tar.gz" >/de
     return 1
   fi
   log "restore: LanceDB from $(basename "$snap") (rows=${rows:-unknown})"
+}
+
+gbrain_pages() { px "timeout 180 gbrain stats 2>/dev/null" 2>/dev/null | awk '/^Pages:/{print $2}'; }
+
+# Second chance when the import from chad-state fails (2026-12-16, 2026-12-19):
+# the cold copy is at most a week old and needs no import.
+cmd_restore_gbrain() {
+  local if_empty="" snap="" pages want d r ts
+  while [ $# -gt 0 ]; do
+    case "$1" in --if-empty) if_empty=1 ;; *) snap="$1" ;; esac
+    shift
+  done
+  if [ -n "$if_empty" ]; then
+    pages=$(gbrain_pages)
+    # No brain at all counts as empty: when GitHub is unreachable, recover's
+    # import never runs `gbrain init`. An unreachable pod prints nothing here.
+    if [[ ! "$pages" =~ ^[0-9]+$ ]] && [ "$(px "[ -e $GBRAIN_DIR/brain.pglite ] || echo absent" 2>/dev/null)" = absent ]; then
+      pages=0
+    fi
+    [[ "$pages" =~ ^[0-9]+$ ]] || {
+      warn "restore: cannot read gbrain's page count — left as is"
+      return 1
+    }
+    if [ "$pages" -gt 0 ]; then
+      log "restore: gbrain has $pages pages — left as is"
+      return 0
+    fi
+  fi
+  if [ -z "$snap" ]; then # newest snapshot known to hold pages
+    for d in $(find "$ROOT/gbrain" -mindepth 1 -maxdepth 1 -type d -name '20*Z' 2>/dev/null | LC_ALL=C sort -r); do
+      r=$(manifest_get "$d/manifest.json" pages)
+      [[ "$r" =~ ^[0-9]+$ ]] && [ "$r" -gt 0 ] || continue
+      snap="$d"
+      break
+    done
+  fi
+  [ -n "$snap" ] && [ -f "$snap/gbrain.tar.gz" ] || {
+    warn "restore: no gbrain snapshot with pages on this Mac"
+    return 1
+  }
+  if [ "$(sha "$snap/gbrain.tar.gz")" != "$(manifest_get "$snap/manifest.json" tar_sha256)" ] \
+    || ! tar_only_under "$snap/gbrain.tar.gz" brain.pglite; then
+    warn "restore: $(basename "$snap") does not match its manifest, or holds other paths — refused"
+    return 1
+  fi
+  local rmodel rdims
+  rmodel=$(manifest_get "$snap/manifest.json" embedding_model)
+  rdims=$(manifest_get "$snap/manifest.json" embedding_dimensions)
+  if [ -z "$rmodel" ]; then
+    rmodel=$GBRAIN_LEGACY_EMBED_MODEL rdims=$GBRAIN_LEGACY_EMBED_DIMS
+  fi
+  [[ "$rmodel" =~ ^[A-Za-z0-9._:/-]+$ && "$rdims" =~ ^[0-9]+$ ]] || {
+    warn "restore: $(basename "$snap") names an unusable embedder (${rmodel:-?} @ ${rdims:-?}) — refused"
+    return 1
+  }
+  ts=$(stamp)
+  # Unpack beside the live brain, then swap under gbrain's owner lock. The old
+  # brain is renamed, never deleted.
+  if ! pxi "set -e; umask 077; mkdir -p $GBRAIN_DIR; cd $GBRAIN_DIR; t=\$(mktemp -d .restore.XXXXXX); tar xzf - -C \"\$t\"; [ -d \"\$t/brain.pglite\" ]
+for p in \$(pgrep -f '^[^ ]*gbrain-bin .*serve' || true); do kill \"\$p\" 2>/dev/null || true; done
+T=\"\$t\" flock -w 120 brain.pglite.gbrain-owner.lock sh -c 'set -e
+if [ -e brain.pglite ]; then mv brain.pglite brain.pglite.pre-restore-$ts; fi
+mv \"\$T/brain.pglite\" brain.pglite'
+rmdir \"\$t\"
+python3 - <<'PY'
+import json, os
+try:
+    c = json.load(open('config.json'))
+except Exception:
+    c = {}
+c.update(engine='pglite', database_path='$GBRAIN_DIR/brain.pglite',
+         embedding_model='$rmodel', embedding_dimensions=$rdims)
+json.dump(c, open('config.json.new', 'w'), indent=2)
+os.replace('config.json.new', 'config.json')
+PY" <"$snap/gbrain.tar.gz" >/dev/null 2>&1; then
+    warn "restore: copying gbrain $(basename "$snap") into the sandbox failed"
+    return 1
+  fi
+  want=$(manifest_get "$snap/manifest.json" pages)
+  pages=$(gbrain_pages)
+  if [ "$pages" != "$want" ]; then
+    warn "restore: gbrain $(basename "$snap") restored but reads ${pages:-?} pages, expected ${want:-?}"
+    return 1
+  fi
+  log "restore: gbrain from $(basename "$snap") ($pages pages)"
 }
 
 due() { # state-file minutes
@@ -445,6 +590,10 @@ case "${1:-}" in
   restore-lancedb)
     shift
     cmd_restore_lancedb "$@"
+    ;;
+  restore-gbrain)
+    shift
+    cmd_restore_gbrain "$@"
     ;;
   *)
     grep '^#   chad-memory-backup.sh' "$0" | sed 's/^# *//'

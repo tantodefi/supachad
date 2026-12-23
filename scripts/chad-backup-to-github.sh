@@ -108,6 +108,17 @@ local_blob_sha() {
     | { sha1sum 2>/dev/null || shasum -a 1; } | awk '{print $1}'
 }
 
+# True when a persona file is still OpenClaw's untouched template. OpenClaw
+# writes these into any workspace that lacks them, minus the front matter.
+# HEARTBEAT.md is not a persona file: its stock copy is how heartbeats are off.
+TEMPLATES="${CHAD_OPENCLAW_TEMPLATES:-/usr/local/lib/node_modules/openclaw/docs/reference/templates}"
+is_stock_persona() {
+  local src="$1" name="${1##*/}"
+  case "$name" in SOUL.md | IDENTITY.md | USER.md | TOOLS.md | AGENTS.md) ;; *) return 1 ;; esac
+  [ -r "$TEMPLATES/$name" ] || return 1
+  [ "$(awk 'NR==1 && /^---/ {f=1; next} f && /^---/ {f=0; next} !f && (seen || NF) {seen=1; print}' "$TEMPLATES/$name")" = "$(cat "$src")" ]
+}
+
 push_file() {
   local src="$1"
   local dst="$2"
@@ -252,6 +263,12 @@ fi
 # [workspace] — push under workspace/<file>
 for f in "${WORKSPACE_FILES[@]}"; do
   if [ -f "${WORKSPACE}/${f}" ]; then
+    # A wiped or rolled-back workspace holds stock files. Pushing them replaces
+    # the only copy a recovery restores from (2026-10-01 and 2026-12-18).
+    if is_stock_persona "${WORKSPACE}/${f}"; then
+      warn "  kept: workspace/${f} (live copy is OpenClaw's stock template, not pushed)"
+      continue
+    fi
     push_file "${WORKSPACE}/${f}" "workspace/${f}"
   fi
 done
@@ -289,7 +306,7 @@ done
 # so subsequent runs skip unchanged pages). The serve process holds the PGLite lock, so
 # we stop it briefly, export, then restart it.
 GBRAIN_DATA="${GBRAIN_DATA:-/sandbox/.gbrain}"
-GBRAIN_SERVE_PID="$(pgrep -f 'gbrain.*serve' | head -1 || true)"
+GBRAIN_SERVE_PID="$(pgrep -f '^[^ ]*gbrain-bin .*serve' | head -1 || true)"
 # Every gbrain command loads the whole PGLite database (~740 MB RSS at 2.5k
 # pages); one such export tipped the 8 GB Docker VM into the OOM that wiped the
 # pod on 2026-10-19. The brain only changes when something writes to it (dream,

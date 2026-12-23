@@ -71,6 +71,12 @@ if [ -z "${NVIDIA_API_KEY:-}" ]; then
   [ -n "$NVIDIA_API_KEY" ] || [ "$OPENAI_API_KEY" = unused ] || NVIDIA_API_KEY=$OPENAI_API_KEY
 fi
 export NVIDIA_API_KEY
+# Chad's embedder since 2026-12-22 is openrouter:openai/text-embedding-3-small
+# (NVIDIA's hosted embed models went DEGRADED / not found for the account).
+if [ -z "${OPENROUTER_API_KEY:-}" ]; then
+  OPENROUTER_API_KEY=$(python3 -c 'import json;print(json.load(open("/sandbox/.nemoclaw/credentials.json")).get("OPENROUTER_API_KEY",""))' 2>/dev/null)
+fi
+[ -n "$OPENROUTER_API_KEY" ] && export OPENROUTER_API_KEY
 
 # gbrain >= 0.60 needs bun >= 1.4.4, but /usr/local/bin/bun stays at the image's
 # version: OpenShell pins each egress binary's sha256 on first use (in the

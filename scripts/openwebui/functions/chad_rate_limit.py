@@ -1,9 +1,9 @@
 """
 title: Chad Lite Rate Limit
 author: chad
-version: 0.3.1
+version: 0.4.0
 required_open_webui_version: 0.5.0
-description: Per-user metering for the free tier. Premium subscribers are unlimited; credit-metered users (who bought credits via Square) consume 1 credit/message and skip the daily cap while in balance; everyone else gets the free daily message cap. The operators' chad model and admins are exempt.
+description: Per-user metering for the free tier. Premium subscribers are unlimited; credit-metered users (who bought credits via Square) consume 1 credit/message and skip the daily cap while in balance; everyone else gets the free daily message cap. The operators' chad model and admins are exempt. An optional per-user daily ceiling (daily_spend_cap, 0 = off) bounds what any one account can cost, premium and credits included.
 """
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
@@ -133,6 +133,21 @@ class Filter:
         exempt_admins: bool = Field(
             default=True, description="Admins are never rate-limited."
         )
+        daily_spend_cap: int = Field(
+            default=0,
+            description=(
+                "Hard ceiling on messages per user per UTC day for every non-exempt user, "
+                "premium and credit users included, so no single account can run up "
+                "unbounded model cost. 0 = off."
+            ),
+        )
+        spend_cap_message: str = Field(
+            default=(
+                "You've reached today's limit of {cap} messages for one account. "
+                "It resets at 00:00 UTC. If you need more, reply to your welcome email."
+            ),
+            description="Shown when daily_spend_cap is hit. {cap} is substituted.",
+        )
         upgrade_message: str = Field(
             default=(
                 "You've reached today's free Chad Lite limit ({limit} messages). "
@@ -163,7 +178,21 @@ class Filter:
         email = user.get("email") or ""
         uid = user.get("id") or email or "anon"
 
-        # Premium subscribers: unlimited, and they never burn credits.
+        # Per-account ceiling first, so a capped user neither gets through nor
+        # burns a credit. Counted for every tier; the free cap below is separate.
+        cap = int(self.valves.daily_spend_cap or 0)
+        if cap > 0:
+            state = _load()
+            day = _today()
+            if state.get("day") != day:
+                state = {"day": day, "counts": {}}
+            totals = state.setdefault("totals", {})
+            if int(totals.get(uid, 0)) >= cap:
+                raise Exception(self.valves.spend_cap_message.format(cap=cap))
+            totals[uid] = int(totals.get(uid, 0)) + 1
+            _save(state)
+
+        # Premium subscribers: no free cap, and they never burn credits.
         if _is_premium(email):
             return body
 
